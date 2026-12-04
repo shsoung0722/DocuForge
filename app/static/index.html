@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocuForge — 근거 기반 문서 자동 작성·개정 스튜디오</title>
+  <link rel="icon" type="image/png" href="/static/Docuforge.png" />
+  <link rel="icon" type="image/x-icon" href="/static/Docuforge.ico" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- ============ Single Clean Top Bar ============ -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">
+          <img src="/static/Docuforge.png" alt="DocuForge 로고" class="brand-logo" />
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">DocuForge</div>
+          <div class="brand-sub">원천 자료와 선례로 업무 문서를 자동 작성·개정합니다</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btnNewSession" class="btn btn-ghost btn-sm" title="현재 작업을 비우고 새 작업 시작">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span>새 작업</span>
+        </button>
+
+        <button type="button" id="btnSettings" class="btn btn-ghost btn-sm" title="API 키 설정">
+          <span id="engineDot" class="status-dot dot-amber"></span>
+          <span>설정</span>
+        </button>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <button type="button" id="btnShutdown" class="btn btn-quiet btn-sm" title="로컬 DocuForge 서버를 안전하게 종료합니다">⏻ 종료</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ Centered 3-Step Progress Stepper ============ -->
+  <nav class="stepper-wrap" aria-label="작성 단계">
+    <ol class="stepper">
+      <li class="step-item is-active" data-step-indicator="1">
+        <button type="button" class="step-btn" data-step-btn="1" aria-current="step">
+          <span class="step-circle">
+            <span class="step-num">1</span>
+            <svg class="step-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </span>
+          <span class="step-label">자료 선택</span>
+        </button>
+      </li>
+      <li class="step-line" data-step-line="1" aria-hidden="true"><span></span></li>
+      <li class="step-item" data-step-indicator="2">
+        <button type="button" class="step-btn" data-step-btn="2">
+          <span class="step-circle">
+            <span class="step-num">2</span>
+            <svg class="step-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </span>
+          <span class="step-label">작성 설정</span>
+        </button>
+      </li>
+      <li class="step-line" data-step-line="2" aria-hidden="true"><span></span></li>
+      <li class="step-item" data-step-indicator="3">
+        <button type="button" class="step-btn" data-step-btn="3">
+          <span class="step-circle">
+            <span class="step-num">3</span>
+            <svg class="step-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </span>
+          <span class="step-label">완성 · 검수</span>
+        </button>
+      </li>
+    </ol>
+  </nav>
+
+  <!-- ============ Wizard Main Container ============ -->
+  <main class="wizard-main">
+
+    <!-- ==================== STEP 1: 자료 선택 ==================== -->
+    <section class="step-view is-active" id="stepView1" data-step="1" aria-label="1단계: 자료 선택">
+      <div class="step-hero">
+        <h1>어떤 자료로 문서를 만들까요?</h1>
+        <p>가지고 있는 파일만 선택하면 신규 작성·개정 여부가 자동으로 결정됩니다</p>
+      </div>
+
+      <!-- 2×2 Clean White Card Grid -->
+      <div class="slot-grid">
+        <!-- Card 1: Source Data -->
+        <article class="slot-card" data-slot="source_data" style="--accent: #0073EA; --accent-text: #0060B9; --accent-soft: #EEF6FF; --accent-border: #BBD9FB;">
+          <div class="slot-card-head">
+            <div class="slot-card-title-wrap">
+              <span class="slot-badge">①</span>
+              <h2>원천 데이터</h2>
+              <span class="slot-count" id="count_source_data" hidden>0</span>
+            </div>
+            <button type="button" class="btn btn-pick" data-pick="source_data">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <span>파일 선택</span>
+            </button>
+          </div>
+          <p class="slot-desc">업체 시험 보고서·성적서, Raw Data, 협의 메일 (PDF, DOCX, XLSX, MSG/EML, HTML) — 수백 페이지도 자동 분할 처리</p>
+          <div class="chip-tray" id="files_source_data" data-empty-pick="source_data"></div>
+        </article>
+
+        <!-- Card 2: Exemplar -->
+        <article class="slot-card" data-slot="exemplar" style="--accent: #A25DDC; --accent-text: #7D3CB8; --accent-soft: #F5EEFC; --accent-border: #DEC4F5;">
+          <div class="slot-card-head">
+            <div class="slot-card-title-wrap">
+              <span class="slot-badge">②</span>
+              <h2>모범 선례 문서</h2>
+              <span class="slot-count" id="count_exemplar" hidden>0</span>
+            </div>
+            <button type="button" class="btn btn-pick" data-pick="exemplar">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <span>파일 선택</span>
+            </button>
+          </div>
+          <p class="slot-desc">QA·유관부서 합의가 완료된 유사 품목 문서 — 목차·표 구조·합의 문구 벤치마크</p>
+          <div class="chip-tray" id="files_exemplar" data-empty-pick="exemplar"></div>
+        </article>
+
+        <!-- Card 3: Target Draft -->
+        <article class="slot-card slot-optional" data-slot="target_draft" style="--accent: #FDAB3D; --accent-text: #B46600; --accent-soft: #FFF6E6; --accent-border: #FDE0AE;">
+          <div class="slot-card-head">
+            <div class="slot-card-title-wrap">
+              <span class="slot-badge">③</span>
+              <h2>개정 대상 원본</h2>
+              <span class="opt-tag">선택</span>
+              <span class="slot-count" id="count_target_draft" hidden>0</span>
+            </div>
+            <button type="button" class="btn btn-pick" data-pick="target_draft">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <span>파일 선택</span>
+            </button>
+          </div>
+          <p class="slot-desc">기존 Word(.docx)를 넣으면 자동으로 <strong>개정 모드(02+)</strong>로 전환되어 서식과 본문을 승계합니다</p>
+          <div class="chip-tray" id="files_target_draft" data-empty-pick="target_draft"></div>
+        </article>
+
+        <!-- Card 4: Reference -->
+        <article class="slot-card slot-optional" data-slot="reference" style="--accent: #579BFC; --accent-text: #1B68D6; --accent-soft: #EDF4FF; --accent-border: #C4DCFE;">
+          <div class="slot-card-head">
+            <div class="slot-card-title-wrap">
+              <span class="slot-badge">④</span>
+              <h2>보조 참조</h2>
+              <span class="opt-tag">선택</span>
+              <span class="slot-count" id="count_reference" hidden>0</span>
+            </div>
+            <button type="button" class="btn btn-pick" data-pick="reference">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <span>파일 선택</span>
+            </button>
+          </div>
+          <p class="slot-desc">판정 기준·맥락으로 참고할 SOP, 계획서(Protocol), 변경관리서, 가이드라인, 관련 메일(MSG/EML)</p>
+          <div class="chip-tray" id="files_reference" data-empty-pick="reference"></div>
+        </article>
+      </div>
+
+      <!-- Preset Style Bar (Auto-ON when ②·③ are empty; always user-toggleable) -->
+      <div class="preset-bar" id="presetBar">
+        <label class="preset-toggle-wrap" for="presetToggle">
+          <span class="switch switch-sm">
+            <input type="checkbox" id="presetToggle" />
+            <span class="switch-slider"></span>
+          </span>
+          <span class="preset-toggle-text">
+            <strong>프리셋 양식 사용</strong>
+            <small id="presetToggleHint">모범 선례(②)·개정 원본(③)이 비어 있으면 자동으로 활성화됩니다.</small>
+          </span>
+        </label>
+        <div class="preset-picker-wrap" id="presetPickerWrap">
+          <select id="presetSelect" class="select-input preset-select" aria-label="프리셋 문서 선택">
+            <option value="">프리셋 없음 (presets 폴더에 .docx 추가)</option>
+          </select>
+          <button type="button" id="btnRefreshPresets" class="btn btn-outline btn-xs" title="presets 폴더의 .docx 목록 새로고침">↻</button>
+        </div>
+      </div>
+
+      <!-- Bottom Auto-Router Summary & Next CTA -->
+      <footer class="step-footer router-bar" id="routerBanner" data-mode="idle">
+        <div class="router-status">
+          <span class="mode-pill mode-idle" id="modePill">대기</span>
+          <div class="router-copy">
+            <div class="router-top-line">
+              <strong id="modeTitle">파일 대기 중</strong>
+              <span class="style-pill" id="styleCascade">표준 마스터 양식(.docx) 사용</span>
+            </div>
+            <div class="router-desc" id="modeDesc">원천 데이터(①) 또는 모범 선례/개정 원본(②·③)을 선택하면 작업 방식이 자동으로 결정됩니다.</div>
+          </div>
+        </div>
+
+        <button type="button" id="btnNextToStep2" class="btn btn-primary btn-lg">
+          <span>다음 단계</span>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </button>
+      </footer>
+    </section>
+
+    <!-- ==================== STEP 2: 작성 설정 ==================== -->
+    <section class="step-view" id="stepView2" data-step="2" hidden aria-label="2단계: 작성 설정">
+      <div class="step-hero step-hero-compact">
+        <div>
+          <h1>작성 조건을 확인하고 초안을 생성하세요</h1>
+          <p>지시사항을 입력하고 출력 포맷과 실행 방식을 선택해 주세요</p>
+        </div>
+        <div class="step2-summary" id="step2Summary">
+          <span class="mode-pill mode-idle sm" id="step2ModePill">대기</span>
+          <span class="step2-file-count" id="step2FileCount">선택된 파일 0개</span>
+        </div>
+      </div>
+
+      <!-- Card 1: Custom Instructions + Author / Prev Eff Date -->
+      <div class="card card-step2">
+        <div class="card-head">
+          <div class="card-title-row">
+            <span class="slot-badge badge-green">⑤</span>
+            <h2>작성 지시사항</h2>
+            <span class="opt-tag">선택</span>
+          </div>
+          <span class="char-count" id="instrCount">0자</span>
+        </div>
+        <textarea
+          id="instructionsInput"
+          class="textarea-main"
+          rows="4"
+          placeholder="특별히 주의할 사항, 계산 규칙, 강조할 문구를 자유롭게 적어주세요.&#10;예: 흡착도 시험 항목명은 '역가'(GC-SOP-00994)로 기재하고, 검체량은 성적서 기재량의 1/2로 작성해줘."
+        ></textarea>
+
+        <div class="meta-inline-row">
+          <div class="inline-field">
+            <label for="authorInput">작성자</label>
+            <input type="text" id="authorInput" class="text-input" value="" placeholder="작성자 성명" autocomplete="off" />
+          </div>
+          <div class="inline-field inline-field-warn" id="prevDateWrap" style="display: none;">
+            <label for="prevEffDate">이전 판 승인일 <span class="warn-tag">확인 권장</span></label>
+            <input type="text" id="prevEffDate" class="text-input" placeholder="예: 2026.09.03." autocomplete="off" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 2: Output Format + Detail Level + Destination + API Model -->
+      <div class="card card-step2">
+        <div class="setting-block">
+          <div class="block-head">
+            <h3>출력 포맷</h3>
+            <span class="rec-reason" id="recReason">문서 구성에 맞춰 추천 포맷이 자동 선택됩니다.</span>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="출력 파일 형식">
+            <button type="button" class="seg-btn active" data-fmt="docx" role="radio" aria-checked="true">
+              <span class="fmt-icon fmt-docx">W</span>
+              <span class="seg-name">Word (.docx)</span>
+              <span class="rec-pill" id="rec_docx">추천</span>
+            </button>
+            <button type="button" class="seg-btn" data-fmt="xlsx" role="radio" aria-checked="false">
+              <span class="fmt-icon fmt-xlsx">X</span>
+              <span class="seg-name">Excel (.xlsx)</span>
+              <span class="rec-pill" id="rec_xlsx" style="display: none;">추천</span>
+            </button>
+            <button type="button" class="seg-btn" data-fmt="pptx" role="radio" aria-checked="false">
+              <span class="fmt-icon fmt-pptx">P</span>
+              <span class="seg-name">PowerPoint (.pptx)</span>
+              <span class="rec-pill" id="rec_pptx" style="display: none;">추천</span>
+            </button>
+          </div>
+        </div>
+
+        <hr class="card-divider" />
+
+        <!-- Content Detail Level -->
+        <div class="setting-block">
+          <div class="block-head">
+            <h3>작성 상세도</h3>
+            <span class="rec-reason" id="detailReason">참고 문서가 없어 표준 기술 보고서 수준으로 균형 있게 작성합니다.</span>
+          </div>
+          <div class="segmented segmented-detail" role="radiogroup" aria-label="작성 상세도 선택">
+            <button type="button" class="seg-btn seg-btn-detail" data-detail="concise" role="radio" aria-checked="false">
+              <span class="seg-detail-title">간결하게</span>
+              <span class="seg-detail-sub">핵심 수치·판정 위주 압축</span>
+            </button>
+            <button type="button" class="seg-btn seg-btn-detail active" data-detail="balanced" role="radio" aria-checked="true">
+              <span class="seg-detail-title">균형 <span class="rec-pill">기본</span></span>
+              <span class="seg-detail-sub">모범/기존 문서 수준에 맞춤</span>
+            </button>
+            <button type="button" class="seg-btn seg-btn-detail" data-detail="detailed" role="radio" aria-checked="false">
+              <span class="seg-detail-title">자세하게</span>
+              <span class="seg-detail-sub">조건·절차·세부 근거 충실</span>
+            </button>
+          </div>
+        </div>
+
+        <hr class="card-divider" />
+
+        <!-- Output Directory & Filename -->
+        <div class="setting-block">
+          <div class="block-head">
+            <h3>저장 위치 및 파일 이름</h3>
+            <span class="rec-reason">생성 완료 후 지정한 폴더에 결과물만 저장됩니다</span>
+          </div>
+          <div class="output-dest-grid">
+            <div class="dest-field">
+              <label for="outputDirInput">저장 폴더</label>
+              <div class="dir-input-row">
+                <input type="text" id="outputDirInput" class="text-input" placeholder="결과물이 저장될 폴더 경로" autocomplete="off" />
+                <button type="button" id="btnPickOutputDir" class="btn btn-outline btn-sm">
+                  <svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  <span>폴더 선택</span>
+                </button>
+              </div>
+            </div>
+            <div class="dest-field">
+              <label for="outputFilenameInput">파일 이름</label>
+              <div class="filename-input-row">
+                <input type="text" id="outputFilenameInput" class="text-input" placeholder="자동 추천 파일명 (수정 가능)" autocomplete="off" />
+                <span class="ext-pill" id="outputExtBadge">.docx</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <hr class="card-divider" />
+
+        <!-- Dynamic AI Model Selector (API Only) -->
+        <div class="setting-block">
+          <div class="block-head">
+            <h3>AI 모델 선택</h3>
+            <div class="block-head-right">
+              <span class="engine-badge is-warn" id="engineStatusLabel">API 키 확인 중...</span>
+              <button type="button" id="btnOpenSettingsFromStep2" class="btn btn-ghost btn-xs">API 키 설정</button>
+            </div>
+          </div>
+
+          <div class="model-select-row" id="modelSelectRow">
+            <div class="select-wrap model-select-wrap">
+              <select id="modelSelect" class="select-input" aria-label="사용할 LLM 모델"></select>
+            </div>
+            <button type="button" id="btnRefreshModels" class="btn btn-outline btn-sm" title="사용 가능한 모델 목록 다시 불러오기">↻ 새로고침</button>
+          </div>
+          <div class="model-hint" id="modelHint">등록된 API 키에서 현재 사용 가능한 모델 목록을 자동으로 불러옵니다.</div>
+
+          <div class="api-key-notice" id="noEngineNotice" hidden>
+            <span class="notice-dot" aria-hidden="true">!</span>
+            <span class="notice-text" id="noEngineNoticeText">등록된 API 키가 없습니다. 설정에서 Gemini·Claude·OpenAI 또는 사내 API 키를 등록해 주세요.</span>
+            <button type="button" id="btnOpenSettingsInline" class="btn btn-amber-soft btn-xs">API 키 설정</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2 Footer -->
+      <footer class="step-footer step2-footer">
+        <button type="button" id="btnBackToStep1" class="btn btn-outline btn-lg">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+          <span>자료 다시 고르기</span>
+        </button>
+
+        <div class="step2-cta-wrap">
+          <span class="policy-note">근거에 없는 값은 추측하지 않고 <mark>[확인 필요]</mark>로 표시합니다</span>
+          <button type="button" id="btnGenerate" class="btn btn-primary btn-cta">
+            <span id="btnGenerateLabel">원클릭 초안 생성하기</span>
+            <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- ==================== STEP 3: 완성 · 검수 ==================== -->
+    <section class="step-view" id="stepView3" data-step="3" hidden aria-label="3단계: 완성 및 검수">
+      <div id="outputStage" class="output-stage">
+
+        <!-- Empty Placeholder -->
+        <div id="emptyState" class="card empty-state">
+          <div class="empty-art" aria-hidden="true">
+            <span class="ea ea1"></span><span class="ea ea2"></span><span class="ea ea3"></span>
+          </div>
+          <h2>아직 생성된 문서가 없습니다</h2>
+          <p>2단계에서 조건을 확인하고 <strong>[원클릭 초안 생성하기]</strong>를 눌러주세요.</p>
+          <button type="button" id="btnBackToStep2Empty" class="btn btn-primary btn-sm">작성 설정으로 이동</button>
+        </div>
+
+        <!-- Live Progress Timeline -->
+        <div id="logBoxWrap" class="card progress-card" style="display: none;">
+          <div class="progress-head">
+            <span id="jobSpinner" class="spinner"></span>
+            <strong id="jobStatusText">문서 분석 및 초안 생성 진행 중...</strong>
+            <span class="elapsed" id="jobElapsed">0:00</span>
+          </div>
+          <div class="pulse-track"><span class="pulse-fill" id="pulseFill"></span></div>
+          <ol class="timeline" id="timeline">
+            <li data-step="0"><span class="tl-dot"></span><span class="tl-label">파일 분석</span></li>
+            <li data-step="1"><span class="tl-dot"></span><span class="tl-label">초안 작성</span></li>
+            <li data-step="2"><span class="tl-dot"></span><span class="tl-label">문서 빌드</span></li>
+            <li data-step="3"><span class="tl-dot"></span><span class="tl-label">교차 검수</span></li>
+          </ol>
+          <details class="log-details" id="logDetails">
+            <summary>실행 로그 보기 <span class="log-count" id="logCount">0</span></summary>
+            <pre id="logConsole" class="log-console"></pre>
+          </details>
+        </div>
+
+        <!-- Completed Output & Audit Results -->
+        <div id="resultSection" class="result-section" style="display: none;">
+          <div class="complete-card">
+            <div class="complete-top">
+              <span class="complete-check" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              </span>
+              <div class="complete-info">
+                <div class="complete-badge">생성 및 교차검수 완료</div>
+                <div class="complete-filename" id="outFilename">문서.docx</div>
+                <div class="complete-sub" id="outSubInfo">MS Word 백그라운드 목차·페이지 번호 자동 갱신 완료</div>
+              </div>
+            </div>
+            <div class="complete-actions">
+              <button type="button" id="btnOpenOffice" class="btn btn-white">Office로 열기</button>
+              <button type="button" id="btnOpenFolder" class="btn btn-white-ghost">폴더 열기</button>
+              <a id="btnDownload" href="#" class="btn btn-white-ghost">다운로드</a>
+            </div>
+          </div>
+
+          <div class="metric-grid">
+            <div class="metric m-amber"><div class="metric-val" id="metricCheck">0</div><div class="metric-label">확인 필요 (문서 내 표시)</div></div>
+            <div class="metric m-green"><div class="metric-val" id="verifiedCount">0</div><div class="metric-label">원천 일치</div></div>
+            <div class="metric m-coral"><div class="metric-val" id="warnCount">0</div><div class="metric-label">대조 권장</div></div>
+            <div class="metric m-blue"><div class="metric-val" id="metricFormat">DOCX</div><div class="metric-label">출력 포맷</div></div>
+          </div>
+
+          <!-- Parse warnings (scanned pages, unanalyzed mail attachments, truncation) -->
+          <div id="parseWarnCard" class="parse-warn-card" style="display: none;">
+            <h4 id="parseWarnTitle">⚠ 원천 자료 확인 필요</h4>
+            <ul id="parseWarnList"></ul>
+            <div id="processingNote" class="processing-note" style="display: none;"></div>
+          </div>
+
+          <!-- Quick Refine -->
+          <div class="card">
+            <div class="card-head">
+              <h3><span class="head-dot purple"></span>빠른 후속 수정 (Quick Refine)</h3>
+            </div>
+            <div class="refine-row">
+              <input
+                type="text"
+                id="refineInput"
+                class="text-input"
+                placeholder="추가 수정 요청을 한 줄로 입력하세요 (예: 3.10항 타당성 문구를 좀 더 상세하게 보강해줘)"
+              />
+              <button type="button" id="btnRefine" class="btn btn-primary">수정 반영</button>
+            </div>
+          </div>
+
+          <!-- Audit Cross-Check -->
+          <div class="card">
+            <div class="card-head">
+              <h3><span class="head-dot green"></span>수치·코드 실존 교차검증</h3>
+            </div>
+            <div id="leakTableWrap" style="display: none; margin-bottom: 14px;">
+              <div class="subtable-title">⚠ 모범 선례 교차오염 의심 항목 <span>(원천 자료에 없고 선례에만 존재하는 수치·코드)</span></div>
+              <div class="table-scroll">
+                <table class="audit-table">
+                  <thead><tr><th>검출 값</th><th>문서 위치</th><th>비고</th></tr></thead>
+                  <tbody id="leakTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div id="warnTableWrap" style="display: none;">
+              <div class="subtable-title">원천 텍스트 내 직접 일치 미발견 수치 <span>(단위 환산·1/2 계산값 여부 확인)</span></div>
+              <div class="table-scroll">
+                <table class="audit-table">
+                  <thead><tr><th>검출 값</th><th>문서 위치</th><th>비고</th></tr></thead>
+                  <tbody id="warnTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <details class="trace-details">
+              <summary>원천 문서 일치 확인된 수치·문서번호 출처 대조표 보기</summary>
+              <div class="table-scroll">
+                <table class="audit-table">
+                  <thead><tr><th>문서 기재 값</th><th>섹션 / 위치</th><th>원천 파일 및 페이지</th></tr></thead>
+                  <tbody id="traceTableBody"></tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div class="step3-nav-bar">
+          <button type="button" id="btnBackToStep2" class="btn btn-outline btn-sm">← 작성 설정 수정</button>
+          <button type="button" id="btnStartAnother" class="btn btn-ghost btn-sm">+ 새 문서 작성하기</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============ Settings Modal (API Key Only) ============ -->
+  <div id="settingsModal" class="overlay overlay-modal" aria-hidden="true">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <h3 id="settingsTitle">API 키 설정</h3>
+        <button type="button" class="btn-close" data-close="settingsModal" title="닫기">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-note">
+          여기서는 <strong>API 키(또는 사내 API 서버)</strong>와 기본 작성자를 관리합니다.
+          실제 사용할 <strong>LLM 모델은 2단계(작성 설정) 드롭다운</strong>에서 자동 조회해 선택할 수 있습니다.
+        </div>
+
+        <div class="api-unified-head">
+          <label class="field-label" for="setApiKey" style="margin:0;">API Key (제공사 자동 인식)</label>
+          <span id="apiDetectedBadge" class="api-detect-badge" hidden>자동 인식됨</span>
+        </div>
+        <input
+          type="password"
+          id="setApiKey"
+          class="text-input"
+          placeholder="Gemini(AIza..., AQ....), Claude(sk-ant-...), OpenAI(sk-...), OpenRouter 등 API 키 입력"
+          autocomplete="off"
+        />
+        <p class="field-hint">어떤 회사의 API 키를 넣어도 자동 인식하여 2단계 드롭다운에 사용 가능한 모델 목록을 불러옵니다. (삭제하려면 입력칸을 비우고 저장)</p>
+
+        <div class="custom-server-box">
+          <label class="toggle-row" for="toggleCustomServer">
+            <span class="toggle-copy">
+              <strong>사내 / 커스텀 API 서버 사용</strong>
+              <small>사내 전용 AI 게이트웨이 등 별도 서버 주소가 필요할 때만 켜세요</small>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="toggleCustomServer" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+          <div id="customServerFields" class="custom-server-fields" hidden>
+            <label class="field-label sm" for="setCustomBaseUrl">서버 주소 (Base URL)</label>
+            <input
+              type="text"
+              id="setCustomBaseUrl"
+              class="text-input input-sm"
+              placeholder="예: https://ai.company.internal/v1 또는 http://localhost:11434/v1"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <label class="field-label" for="setDefaultAuthor">기본 작성자 성명</label>
+        <input type="text" id="setDefaultAuthor" class="text-input" value="" placeholder="기본 작성자 성명 (선택)" />
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-outline" data-close="settingsModal">취소</button>
+        <button type="button" id="btnSaveSettings" class="btn btn-primary">설정 저장</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ Pre-flight Guard Alert Modal ============ -->
+  <div id="guardModal" class="overlay overlay-modal" aria-hidden="true">
+    <div class="modal-box modal-box-sm" role="alertdialog" aria-modal="true" aria-labelledby="guardTitle">
+      <div class="modal-head">
+        <h3 id="guardTitle">⚠ API 키 설정이 필요합니다</h3>
+        <button type="button" class="btn-close" data-close="guardModal" title="닫기">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="guardMessage" class="guard-message">등록된 API 키가 없습니다. 설정에서 Gemini·Claude·OpenAI 또는 사내 API 키를 등록한 뒤 다시 시도해 주세요.</p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btnGuardClose" class="btn btn-outline" data-close="guardModal">닫기</button>
+        <button type="button" id="btnGuardOpenSettings" class="btn btn-primary">API 키 설정</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Non-blocking Floating Native Picker Notice -->
+  <div id="pickerBanner" class="picker-banner" aria-hidden="true">
+    <span class="picker-banner-dot"></span>
+    <span id="pickerTitle">윈도우 탐색기에서 파일을 선택해 주세요...</span>
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

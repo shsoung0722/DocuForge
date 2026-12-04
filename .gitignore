@@ -1,0 +1,18 @@
+# 가상환경 및 파이썬 캐시
+.venv/
+__pycache__/
+*.py[cod]
+
+# 개인 설정(API 키 포함), 작업 이력, 출력 결과물
+workspaces/
+outputs/
+
+# 사내 양식(.docx) 제외 (각자 자기 양식을 넣어 쓰도록)
+presets/*.docx
+
+# 내 PC 경로가 들어간 바로가기 제외
+*.lnk
+
+# OS 임시 파일
+Thumbs.db
+.DS_Store

@@ -1,0 +1,1362 @@
+from __future__ import annotations
+
+import re
+import shutil
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+
+from app.config import PRESETS_DIR, list_preset_files
+from app.ooxml_validator import _CT_SETTINGS_ORDER, validate_docx_ooxml
+from app.style_builder import (
+    DesignTokens,
+    build_canonical_numbering_xml,
+    build_canonical_styles_xml,
+    extract_design_tokens,
+    strip_leading_heading_number,
+)
+
+if TYPE_CHECKING:
+    from lxml import etree
+
+W_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R_URI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+REL_URI = "http://schemas.openxmlformats.org/package/2006/relationships"
+CT_URI = "http://schemas.openxmlformats.org/package/2006/content-types"
+XML_URI = "http://www.w3.org/XML/1998/namespace"
+W = f"{{{W_URI}}}"
+
+_FN_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+_FN_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+_NUM_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+_NUM_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"
+_STYLES_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+_STYLES_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
+
+
+def _w_el(tag: str, **attrs: str) -> etree._Element:
+    from lxml import etree
+
+    el = etree.Element(f"{W}{tag}")
+    for k, v in attrs.items():
+        el.set(f"{W}{k}", str(v))
+    return el
+
+
+def normalize_scientific_tokens(text: str) -> str:
+    """
+    Protect scientific notation & units from losing superscripts,
+    and normalize [확인 필요...] into {{CHECK:...}} highlight tokens.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    s = re.sub(r"(10)\^(-?\d+)", r"\1{{SUP:\2}}", s)
+    s = re.sub(r"\b(cm|mm|m|km)\^([23])\b", r"\1{{SUP:\2}}", s)
+
+    sup_map = {
+        "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+        "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9", "⁻": "-",
+    }
+
+    def repl_unicode_sup(m: re.Match) -> str:
+        base = m.group(1)
+        sup_chars = "".join(sup_map.get(ch, ch) for ch in m.group(2))
+        return f"{base}{{{{SUP:{sup_chars}}}}}"
+
+    s = re.sub(r"(10|cm|mm|m)([⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+)", repl_unicode_sup, s)
+
+    def wrap_check(m: re.Match) -> str:
+        return f"{{{{CHECK:{m.group(0)}}}}}"
+
+    parts = re.split(r"(\{\{CHECK:.*?\}\})", s)
+    out_parts = []
+    for p in parts:
+        if p.startswith("{{CHECK:"):
+            out_parts.append(p)
+        else:
+            p = re.sub(r"\[확인\s*필요[^\]]*\]", wrap_check, p)
+            out_parts.append(p)
+    return "".join(out_parts)
+
+
+@dataclass
+class BuildContext:
+    """Thread-safe per-build state with lazy sequential footnote & unique bookmark allocation."""
+    tokens: DesignTokens
+    fn_enabled: bool = False
+    fn_text_map: Dict[str, str] = field(default_factory=dict)  # logical_id -> text
+    fn_id_map: Dict[str, str] = field(default_factory=dict)  # logical_id -> physical_id ("1", "2", ...)
+    fn_used: Dict[str, Dict[str, str]] = field(default_factory=dict)  # physical_id -> {"bookmark", "display", "text"}
+    fn_next_phys: int = 1
+    bm_counter: int = 100
+    allow_highlight: bool = True
+
+    def next_bookmark_id(self) -> int:
+        self.bm_counter += 1
+        return self.bm_counter
+
+    def alloc_footnote(self, logical_id: str) -> Optional[Tuple[str, bool, str, str]]:
+        """Lazily assign sequential physical ID 1..N on first reference. Returns (phys_id, is_first, bm_name, display)."""
+        if logical_id not in self.fn_text_map:
+            return None
+        if logical_id not in self.fn_id_map:
+            phys_id = str(self.fn_next_phys)
+            self.fn_next_phys += 1
+            self.fn_id_map[logical_id] = phys_id
+            bm_name = f"_RefFN{phys_id}"
+            self.fn_used[phys_id] = {
+                "bookmark": bm_name,
+                "display": phys_id,
+                "text": self.fn_text_map[logical_id],
+            }
+            return phys_id, True, bm_name, phys_id
+        phys_id = self.fn_id_map[logical_id]
+        info = self.fn_used[phys_id]
+        return phys_id, False, info["bookmark"], info["display"]
+
+
+def _ensure_part_registered(
+    tmp_dir: Path,
+    rels_type: str,
+    rel_target: str,
+    ct_part_name: str,
+    ct_content_type: str,
+) -> None:
+    from lxml import etree
+
+    rels_path = tmp_dir / "word" / "_rels" / "document.xml.rels"
+    if rels_path.exists():
+        r_tree = etree.parse(str(rels_path))
+        r_root = r_tree.getroot()
+    else:
+        rels_path.parent.mkdir(parents=True, exist_ok=True)
+        r_root = etree.Element(f"{{{REL_URI}}}Relationships")
+        r_tree = etree.ElementTree(r_root)
+
+    if not any(el.get("Type") == rels_type for el in r_root):
+        max_rid = 0
+        for el in r_root:
+            m = re.match(r"^rId(\d+)$", el.get("Id") or "")
+            if m:
+                max_rid = max(max_rid, int(m.group(1)))
+        rel_el = etree.Element(f"{{{REL_URI}}}Relationship")
+        rel_el.set("Id", f"rId{max_rid + 1}")
+        rel_el.set("Type", rels_type)
+        rel_el.set("Target", rel_target)
+        r_root.append(rel_el)
+        r_tree.write(str(rels_path), encoding="utf-8", xml_declaration=True)
+
+    ct_path = tmp_dir / "[Content_Types].xml"
+    if ct_path.exists():
+        ct_tree = etree.parse(str(ct_path))
+        ct_root = ct_tree.getroot()
+        if not any(el.get("PartName") == ct_part_name for el in ct_root.findall(f"{{{CT_URI}}}Override")):
+            ov = etree.Element(f"{{{CT_URI}}}Override")
+            ov.set("PartName", ct_part_name)
+            ov.set("ContentType", ct_content_type)
+            ct_root.append(ov)
+            ct_tree.write(str(ct_path), encoding="utf-8", xml_declaration=True)
+
+
+def _remove_part_registration(tmp_dir: Path, target_suffixes: Tuple[str, ...]) -> None:
+    from lxml import etree
+
+    rels_path = tmp_dir / "word" / "_rels" / "document.xml.rels"
+    if rels_path.exists():
+        r_tree = etree.parse(str(rels_path))
+        r_root = r_tree.getroot()
+        changed = False
+        for el in list(r_root):
+            tgt = (el.get("Target") or "").lstrip("/").lower()
+            if any(tgt == s or tgt.endswith("/" + s) for s in target_suffixes):
+                r_root.remove(el)
+                changed = True
+        if changed:
+            r_tree.write(str(rels_path), encoding="utf-8", xml_declaration=True)
+
+    ct_path = tmp_dir / "[Content_Types].xml"
+    if ct_path.exists():
+        ct_tree = etree.parse(str(ct_path))
+        ct_root = ct_tree.getroot()
+        changed = False
+        for ov in list(ct_root.findall(f"{{{CT_URI}}}Override")):
+            pn = (ov.get("PartName") or "").lstrip("/").lower()
+            if any(pn == f"word/{s}" or pn == s for s in target_suffixes):
+                ct_root.remove(ov)
+                changed = True
+        if changed:
+            ct_tree.write(str(ct_path), encoding="utf-8", xml_declaration=True)
+
+
+def _prune_legacy_parts(tmp_dir: Path) -> None:
+    """Remove stale comments, endnotes, people, and stylesWithEffects parts from template."""
+    from lxml import etree
+
+    removed_names: List[str] = []
+    for pat in ("comments*.xml", "endnotes.xml", "people.xml", "stylesWithEffects.xml"):
+        for f in (tmp_dir / "word").glob(pat):
+            if f.is_file():
+                removed_names.append(f.name.lower())
+                f.unlink()
+
+    if removed_names:
+        _remove_part_registration(tmp_dir, tuple(removed_names))
+
+    settings_path = tmp_dir / "word" / "settings.xml"
+    if settings_path.exists():
+        s_tree = etree.parse(str(settings_path))
+        s_root = s_tree.getroot()
+        changed = False
+        for ep in list(s_root.findall(f"{W}endnotePr")):
+            s_root.remove(ep)
+            changed = True
+        if changed:
+            s_tree.write(str(settings_path), encoding="utf-8", xml_declaration=True)
+
+
+def _normalize_headers_footers(tmp_dir: Path, valid_style_ids: Dict[str, str]) -> None:
+    """
+    Preserve exemplar headers/footers (logos, header tables) while remapping dangling
+    style references (missing tblStyle -> TableNormal, pStyle -> Header/Footer, drop missing rStyle),
+    stripping dangling numPr, and removing comment markers.
+    """
+    from lxml import etree
+
+    for hf_path in list((tmp_dir / "word").glob("header*.xml")) + list((tmp_dir / "word").glob("footer*.xml")):
+        is_header = hf_path.name.startswith("header")
+        default_pstyle = "Header" if is_header else "Footer"
+        tree = etree.parse(str(hf_path))
+        root = tree.getroot()
+
+        for ps in list(root.findall(f".//{W}pStyle")):
+            val = ps.get(f"{W}val")
+            if val not in valid_style_ids or valid_style_ids[val] != "paragraph":
+                ps.set(f"{W}val", default_pstyle)
+
+        for ts in list(root.findall(f".//{W}tblStyle")):
+            val = ts.get(f"{W}val")
+            if val not in valid_style_ids or valid_style_ids[val] != "table":
+                ts.set(f"{W}val", "TableNormal")
+
+        for rs in list(root.findall(f".//{W}rStyle")):
+            val = rs.get(f"{W}val")
+            if val not in valid_style_ids or valid_style_ids[val] != "character":
+                parent = rs.getparent()
+                if parent is not None:
+                    parent.remove(rs)
+
+        for np_el in list(root.findall(f".//{W}numPr")):
+            parent = np_el.getparent()
+            if parent is not None:
+                parent.remove(np_el)
+
+        for ctag in ("commentRangeStart", "commentRangeEnd", "commentReference"):
+            for cel in list(root.findall(f".//{W}{ctag}")):
+                parent = cel.getparent()
+                if parent is not None:
+                    parent.remove(cel)
+
+        tree.write(str(hf_path), encoding="utf-8", xml_declaration=True)
+
+
+def _insert_setting_element(s_root: etree._Element, el: etree._Element) -> None:
+    """Insert a `w:*` child into word/settings.xml respecting ECMA-376 CT_Settings order."""
+    local = el.tag[len(W):] if el.tag.startswith(W) else el.tag
+    order_map = {name: i for i, name in enumerate(_CT_SETTINGS_ORDER)}
+    target_idx = order_map.get(local, len(_CT_SETTINGS_ORDER))
+
+    insert_pos = len(s_root)
+    for idx, ch in enumerate(s_root):
+        if not isinstance(ch.tag, str):
+            continue
+        if not ch.tag.startswith(W):
+            # Must come BEFORE m:mathPr / w14:docId / w15:docId extensions
+            insert_pos = min(insert_pos, idx)
+            break
+        ch_local = ch.tag[len(W):]
+        ch_idx = order_map.get(ch_local)
+        if ch_idx is not None and ch_idx > target_idx:
+            insert_pos = idx
+            break
+    s_root.insert(insert_pos, el)
+
+
+def _bootstrap_footnotes_part(tmp_dir: Path, settings_path: Path) -> Path:
+    """Create a valid minimal word/footnotes.xml + rels + Content_Types + settings footnotePr."""
+    from lxml import etree
+
+    fn_path = tmp_dir / "word" / "footnotes.xml"
+    fn_root = etree.Element(f"{W}footnotes", nsmap={"w": W_URI, "r": R_URI})
+
+    sep = _w_el("footnote", type="separator", id="-1")
+    p_sep = _w_el("p")
+    r_sep = _w_el("r")
+    r_sep.append(_w_el("separator"))
+    p_sep.append(r_sep)
+    sep.append(p_sep)
+    fn_root.append(sep)
+
+    cont = _w_el("footnote", type="continuationSeparator", id="0")
+    p_cont = _w_el("p")
+    r_cont = _w_el("r")
+    r_cont.append(_w_el("continuationSeparator"))
+    p_cont.append(r_cont)
+    cont.append(p_cont)
+    fn_root.append(cont)
+
+    etree.ElementTree(fn_root).write(str(fn_path), encoding="utf-8", xml_declaration=True)
+
+    # Register in word/_rels/document.xml.rels
+    rels_path = tmp_dir / "word" / "_rels" / "document.xml.rels"
+    if rels_path.exists():
+        r_tree = etree.parse(str(rels_path))
+        r_root = r_tree.getroot()
+    else:
+        rels_path.parent.mkdir(parents=True, exist_ok=True)
+        r_root = etree.Element(f"{{{REL_URI}}}Relationships")
+        r_tree = etree.ElementTree(r_root)
+
+    already_rel = any(el.get("Type") == _FN_RELS_TYPE for el in r_root)
+    if not already_rel:
+        max_rid = 0
+        for el in r_root:
+            rid = el.get("Id") or ""
+            m = re.match(r"^rId(\d+)$", rid)
+            if m:
+                max_rid = max(max_rid, int(m.group(1)))
+        rel_el = etree.Element(f"{{{REL_URI}}}Relationship")
+        rel_el.set("Id", f"rId{max_rid + 1}")
+        rel_el.set("Type", _FN_RELS_TYPE)
+        rel_el.set("Target", "footnotes.xml")
+        r_root.append(rel_el)
+        r_tree.write(str(rels_path), encoding="utf-8", xml_declaration=True)
+
+    # Register Override in [Content_Types].xml
+    ct_path = tmp_dir / "[Content_Types].xml"
+    if ct_path.exists():
+        ct_tree = etree.parse(str(ct_path))
+        ct_root = ct_tree.getroot()
+        has_ov = any(el.get("PartName") == "/word/footnotes.xml" for el in ct_root.findall(f"{{{CT_URI}}}Override"))
+        if not has_ov:
+            ov = etree.Element(f"{{{CT_URI}}}Override")
+            ov.set("PartName", "/word/footnotes.xml")
+            ov.set("ContentType", _FN_CONTENT_TYPE)
+            ct_root.append(ov)
+            ct_tree.write(str(ct_path), encoding="utf-8", xml_declaration=True)
+
+    # Ensure <w:footnotePr> in word/settings.xml
+    if settings_path.exists():
+        s_tree = etree.parse(str(settings_path))
+        s_root = s_tree.getroot()
+        if s_root.find(f"{W}footnotePr") is None:
+            fn_pr = _w_el("footnotePr")
+            fn_pr.append(_w_el("footnote", id="-1"))
+            fn_pr.append(_w_el("footnote", id="0"))
+            _insert_setting_element(s_root, fn_pr)
+            s_tree.write(str(settings_path), encoding="utf-8", xml_declaration=True)
+
+    return fn_path
+
+
+def _fn_ref_rpr() -> etree._Element:
+    rPr = _w_el("rPr")
+    rPr.append(_w_el("rStyle", val="FootnoteReference"))
+    return rPr
+
+
+def _append_footnote_token(
+    ctx: BuildContext,
+    p_el: etree._Element,
+    logical_id: str,
+) -> None:
+    if not ctx.fn_enabled:
+        return
+
+    alloc = ctx.alloc_footnote(logical_id)
+    if not alloc:
+        r = _w_el("r")
+        r.append(_fn_ref_rpr())
+        t = _w_el("t")
+        t.text = logical_id
+        r.append(t)
+        p_el.append(r)
+        return
+
+    phys_id, is_first, bm_name, display = alloc
+    if is_first:
+        bm_id = str(ctx.next_bookmark_id())
+        p_el.append(_w_el("bookmarkStart", id=bm_id, name=bm_name))
+        r = _w_el("r")
+        r.append(_fn_ref_rpr())
+        r.append(_w_el("footnoteReference", id=phys_id))
+        p_el.append(r)
+        p_el.append(_w_el("bookmarkEnd", id=bm_id))
+        return
+
+    fld = _w_el("fldSimple", instr=f" NOTEREF {bm_name} \\f \\h ")
+    r = _w_el("r")
+    r.append(_fn_ref_rpr())
+    t = _w_el("t")
+    t.text = display
+    r.append(t)
+    fld.append(r)
+    p_el.append(fld)
+
+
+def _split_top_level_tokens(text: str) -> List[str]:
+    """Split `text` into plain segments and balanced `{{TAG:...}}` tokens (supporting nested `{{...}}`)."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    buf: List[str] = []
+    while i < n:
+        if text[i : i + 2] == "{{" and any(
+            text.startswith(f"{{{{{tag}:", i) for tag in ("B", "SUP", "SUB", "FN", "CHECK")
+        ):
+            depth = 1
+            j = i + 2
+            while j < n - 1 and depth > 0:
+                if text[j : j + 2] == "{{":
+                    depth += 1
+                    j += 2
+                elif text[j : j + 2] == "}}":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth == 0:
+                if buf:
+                    out.append("".join(buf))
+                    buf.clear()
+                out.append(text[i:j])
+                i = j
+                continue
+        buf.append(text[i])
+        i += 1
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def _emit_rich_segments(
+    ctx: BuildContext,
+    p_el: etree._Element,
+    text: str,
+    *,
+    bold: bool = False,
+    highlight: bool = False,
+    vert_align: Optional[str] = None,
+) -> None:
+    for tok in _split_top_level_tokens(text):
+        if not tok:
+            continue
+
+        m_fn = re.match(r"^\{\{FN:(\d+)\}\}$", tok)
+        if m_fn:
+            _append_footnote_token(ctx, p_el, m_fn.group(1))
+            continue
+
+        if tok.startswith("{{B:") and tok.endswith("}}"):
+            _emit_rich_segments(ctx, p_el, tok[4:-2], bold=True, highlight=highlight, vert_align=vert_align)
+            continue
+        if tok.startswith("{{SUP:") and tok.endswith("}}"):
+            _emit_rich_segments(ctx, p_el, tok[6:-2], bold=bold, highlight=highlight, vert_align="superscript")
+            continue
+        if tok.startswith("{{SUB:") and tok.endswith("}}"):
+            _emit_rich_segments(ctx, p_el, tok[6:-2], bold=bold, highlight=highlight, vert_align="subscript")
+            continue
+        if tok.startswith("{{CHECK:") and tok.endswith("}}"):
+            hl = bool(ctx.allow_highlight)
+            _emit_rich_segments(
+                ctx,
+                p_el,
+                tok[8:-2],
+                bold=bold or hl,
+                highlight=highlight or hl,
+                vert_align=vert_align,
+            )
+            continue
+
+        r = _w_el("r")
+        if bold or highlight or vert_align:
+            rPr = _w_el("rPr")
+            if bold:
+                rPr.append(_w_el("b"))
+                rPr.append(_w_el("bCs"))
+            if highlight:
+                rPr.append(_w_el("highlight", val="yellow"))
+            if vert_align:
+                rPr.append(_w_el("vertAlign", val=vert_align))
+            r.append(rPr)
+
+        t = _w_el("t")
+        t.set(f"{{{XML_URI}}}space", "preserve")
+        t.text = tok
+        r.append(t)
+        p_el.append(r)
+
+
+def _add_rich_runs(
+    ctx: BuildContext,
+    p_el: etree._Element,
+    raw_text: str,
+    default_bold: bool = False,
+) -> None:
+    """
+    Emit Style-First `<w:r>` runs with NO direct `rFonts`/`sz` overrides.
+    Plain text runs have zero `<w:rPr>` and inherit 100% from the paragraph style.
+    Supports nested inline markup (e.g. `{{B:10{{SUP:7}}}}`).
+    """
+    text = normalize_scientific_tokens(raw_text)
+    _emit_rich_segments(ctx, p_el, text, bold=default_bold)
+
+
+def _make_paragraph(
+    ctx: BuildContext,
+    style_id: Optional[str],
+    text: str,
+    page_break_before: bool = False,
+    jc_val: Optional[str] = None,
+    default_bold: bool = False,
+) -> etree._Element:
+    """
+    Build a Style-First `<w:p>` respecting ECMA-376 CT_PPr ordering:
+    pStyle -> pageBreakBefore -> jc
+    """
+    p = _w_el("p")
+    pPr = _w_el("pPr")
+    if style_id:
+        pPr.append(_w_el("pStyle", val=style_id))
+    if page_break_before:
+        pPr.append(_w_el("pageBreakBefore"))
+    if jc_val:
+        pPr.append(_w_el("jc", val=jc_val))
+    if len(pPr) > 0:
+        p.append(pPr)
+
+    if text:
+        _add_rich_runs(ctx, p, text, default_bold=default_bold)
+    return p
+
+
+def _infer_table_num_cols(rows_raw: List[List[Any]]) -> int:
+    """Compute true column count across ALL rows accounting for col_span and carried-over row_span."""
+    num_rows = len(rows_raw)
+    occupied: List[Set[int]] = [set() for _ in range(num_rows)]
+    max_cols = 1
+
+    for r_idx, row in enumerate(rows_raw):
+        c_cursor = 0
+        for raw_cell in row:
+            while c_cursor in occupied[r_idx]:
+                c_cursor += 1
+            if isinstance(raw_cell, dict):
+                c_span = max(1, int(raw_cell.get("col_span", 1) or 1))
+                r_span = max(1, min(int(raw_cell.get("row_span", 1) or 1), num_rows - r_idx))
+            else:
+                c_span = 1
+                r_span = 1
+
+            for rs in range(r_span):
+                for cs in range(c_span):
+                    occupied[r_idx + rs].add(c_cursor + cs)
+            c_cursor += c_span
+            if c_cursor > max_cols:
+                max_cols = c_cursor
+        if occupied[r_idx]:
+            max_cols = max(max_cols, max(occupied[r_idx]) + 1)
+
+    return max(1, max_cols)
+
+
+def _expand_table_matrix(
+    rows_raw: List[List[Any]],
+    num_cols: int,
+    has_header_row: bool = False,
+) -> List[List[Dict[str, Any]]]:
+    """
+    Convert row_span & col_span table definitions into an exact OOXML rectangular grid.
+    Shading and bold default to False unless explicitly set per cell OR
+    `has_header_row=True` with >=2 rows on row 0.
+    """
+    num_rows = len(rows_raw)
+    grid: List[List[Optional[Dict[str, Any]]]] = [[None] * num_cols for _ in range(num_rows)]
+    auto_hdr = bool(has_header_row and num_rows >= 2)
+
+    for r_idx, row in enumerate(rows_raw):
+        c_cursor = 0
+        default_hdr_flag = (r_idx == 0 and auto_hdr)
+        for raw_cell in row:
+            while c_cursor < num_cols and grid[r_idx][c_cursor] is not None:
+                c_cursor += 1
+            if c_cursor >= num_cols:
+                break
+
+            if isinstance(raw_cell, dict):
+                cell_dict = dict(raw_cell)
+            else:
+                cell_dict = {"text": "" if raw_cell is None else str(raw_cell)}
+
+            col_span = max(1, min(int(cell_dict.get("col_span", 1) or 1), num_cols - c_cursor))
+            row_span = max(1, min(int(cell_dict.get("row_span", 1) or 1), num_rows - r_idx))
+
+            base_spec = {
+                "text": cell_dict.get("text", ""),
+                "shaded": bool(cell_dict["shaded"]) if "shaded" in cell_dict else default_hdr_flag,
+                "bold": bool(cell_dict["bold"]) if "bold" in cell_dict else default_hdr_flag,
+                "align": cell_dict.get("align", "center"),
+                "col_span": col_span,
+                "v_merge": "restart" if row_span > 1 else "none",
+                "keep_next": bool(cell_dict.get("keep_next", False)),
+            }
+            grid[r_idx][c_cursor] = base_spec
+            for cs in range(1, col_span):
+                grid[r_idx][c_cursor + cs] = {"_skip": True}
+
+            for rs in range(1, row_span):
+                grid[r_idx + rs][c_cursor] = {
+                    "text": "",
+                    "shaded": base_spec["shaded"],
+                    "bold": False,
+                    "align": base_spec["align"],
+                    "col_span": col_span,
+                    "v_merge": "continue",
+                    "keep_next": bool(cell_dict.get("keep_next", False)) and (rs < row_span - 1),
+                }
+                for cs in range(1, col_span):
+                    grid[r_idx + rs][c_cursor + cs] = {"_skip": True}
+
+            c_cursor += col_span
+
+        for c_fill in range(num_cols):
+            if grid[r_idx][c_fill] is None:
+                grid[r_idx][c_fill] = {
+                    "text": "",
+                    "shaded": False,
+                    "bold": False,
+                    "align": "center",
+                    "col_span": 1,
+                    "v_merge": "none",
+                    "keep_next": False,
+                }
+
+    final_rows: List[List[Dict[str, Any]]] = []
+    for r_idx in range(num_rows):
+        row_specs: List[Dict[str, Any]] = []
+        for c_idx in range(num_cols):
+            sp = grid[r_idx][c_idx]
+            if sp and not sp.get("_skip"):
+                sp["start_col"] = c_idx
+                row_specs.append(sp)
+        final_rows.append(row_specs)
+    return final_rows
+
+
+def _build_ooxml_table(
+    ctx: BuildContext,
+    rows_raw: List[List[Any]],
+    col_weights: Optional[List[float]] = None,
+    indent_level: int = 2,
+    repeat_header: bool = True,
+    has_header_row: bool = False,
+    outer_double: bool = False,
+    row_heights: Optional[List[Optional[int]]] = None,
+) -> etree._Element:
+    if not rows_raw:
+        rows_raw = [[""]]
+
+    num_cols = _infer_table_num_cols(rows_raw)
+    # Match header1.xml exactly: full content width, centered, no tblInd
+    total_w = ctx.tokens.content_width_dxa
+
+    if col_weights and len(col_weights) == num_cols and sum(col_weights) > 0:
+        w_sum = float(sum(col_weights))
+        col_widths = [max(600, int(round(total_w * (float(w) / w_sum)))) for w in col_weights]
+        col_widths[-1] += total_w - sum(col_widths)
+    else:
+        col_w = total_w // num_cols
+        col_widths = [col_w] * num_cols
+        col_widths[-1] += total_w - sum(col_widths)
+
+    expanded_rows = _expand_table_matrix(rows_raw, num_cols, has_header_row=has_header_row)
+
+    tbl = _w_el("tbl")
+    tblPr = _w_el("tblPr")
+    tblPr.append(_w_el("tblStyle", val="TableGrid"))
+    tblPr.append(_w_el("tblW", w=str(total_w), type="dxa"))
+    tblPr.append(_w_el("jc", val="center"))
+    if outer_double:
+        borders = _w_el("tblBorders")
+        for bside in ("top", "left", "bottom", "right"):
+            borders.append(_w_el(bside, val="double", sz="6", space="0", color="000000"))
+        for bside in ("insideH", "insideV"):
+            borders.append(_w_el(bside, val="single", sz="4", space="0", color="000000"))
+        tblPr.append(borders)
+    tblPr.append(_w_el("tblLayout", type="fixed"))
+    tblPr.append(
+        _w_el(
+            "tblLook",
+            val="04A0",
+            firstRow="1" if has_header_row else "0",
+            lastRow="0",
+            firstColumn="0",
+            lastColumn="0",
+            noHBand="0",
+            noVBand="1",
+        )
+    )
+    tbl.append(tblPr)
+
+    tblGrid = _w_el("tblGrid")
+    for cw in col_widths:
+        tblGrid.append(_w_el("gridCol", w=str(cw)))
+    tbl.append(tblGrid)
+
+    for r_idx, row_specs in enumerate(expanded_rows):
+        tr = _w_el("tr")
+        trPr = _w_el("trPr")
+        trPr.append(_w_el("cantSplit"))
+        if repeat_header and r_idx == 0 and len(expanded_rows) >= 2:
+            trPr.append(_w_el("tblHeader"))
+        rh = row_heights[r_idx] if (row_heights and r_idx < len(row_heights) and row_heights[r_idx]) else 340
+        trPr.append(_w_el("trHeight", val=str(rh)))
+        tr.append(trPr)
+
+        for cs in row_specs:
+            start_c = cs["start_col"]
+            c_span = cs["col_span"]
+            cell_w = sum(col_widths[start_c : start_c + c_span])
+
+            tc = _w_el("tc")
+            tcPr = _w_el("tcPr")
+            tcPr.append(_w_el("tcW", w=str(cell_w), type="dxa"))
+            if c_span > 1:
+                tcPr.append(_w_el("gridSpan", val=str(c_span)))
+            if cs["v_merge"] == "restart":
+                tcPr.append(_w_el("vMerge", val="restart"))
+            elif cs["v_merge"] == "continue":
+                tcPr.append(_w_el("vMerge"))
+            if cs["shaded"]:
+                tcPr.append(_w_el("shd", val="clear", color="auto", fill=ctx.tokens.table_header_fill))
+            tcPr.append(_w_el("vAlign", val="center"))
+            tc.append(tcPr)
+
+            raw_txt = cs["text"]
+            if isinstance(raw_txt, list):
+                lines = [str(x) for x in raw_txt]
+            else:
+                lines = str(raw_txt).split("\n") if raw_txt else [""]
+
+            align = cs["align"] if cs["align"] in ("center", "left", "both", "right") else "center"
+            is_header_cell = bool(cs["bold"] and cs["shaded"])
+            cell_style = "DFTableHeader" if is_header_cell else "DFTableCell"
+            extra_bold = bool(cs["bold"] and not is_header_cell)
+            jc_override = align if align != "center" else None
+
+            for ln in lines:
+                p = _w_el("p")
+                pPr = _w_el("pPr")
+                pPr.append(_w_el("pStyle", val=cell_style))
+                if cs.get("keep_next"):
+                    pPr.append(_w_el("keepNext"))
+                if jc_override:
+                    pPr.append(_w_el("jc", val=jc_override))
+                p.append(pPr)
+                if ln:
+                    _add_rich_runs(ctx, p, ln, default_bold=extra_bold)
+                tc.append(p)
+
+            tr.append(tc)
+
+        tbl.append(tr)
+
+    return tbl
+
+
+def _build_attachment_heading_node(ctx: BuildContext, text: str) -> etree._Element:
+    return _make_paragraph(ctx, "DFAttachment", text)
+
+
+def _build_revision_history_nodes(ctx: BuildContext, rev_spec: Dict[str, Any]) -> List[etree._Element]:
+    nodes: List[etree._Element] = []
+    nodes.append(_build_attachment_heading_node(ctx, "문서 변경 이력"))
+
+    doc_no = rev_spec.get("doc_number") or "[확인 필요: 문서번호]"
+    doc_title = rev_spec.get("doc_title") or "[확인 필요: 문서명]"
+    total_w = ctx.tokens.content_width_dxa
+    col1_w = int(round(total_w * 0.25))
+    col2_w = total_w - col1_w
+
+    meta_tbl = _w_el("tbl")
+    tPr = _w_el("tblPr")
+    tPr.append(_w_el("tblStyle", val="TableNormal"))
+    tPr.append(_w_el("tblW", w=str(total_w), type="dxa"))
+    tPr.append(_w_el("jc", val="center"))
+    tPr.append(_w_el("tblLayout", type="fixed"))
+    meta_tbl.append(tPr)
+    tGrid = _w_el("tblGrid")
+    tGrid.append(_w_el("gridCol", w=str(col1_w)))
+    tGrid.append(_w_el("gridCol", w=str(col2_w)))
+    meta_tbl.append(tGrid)
+
+    def _meta_border_row(is_top: bool) -> etree._Element:
+        tr = _w_el("tr")
+        tc = _w_el("tc")
+        tcPr = _w_el("tcPr")
+        tcPr.append(_w_el("tcW", w=str(total_w), type="dxa"))
+        tcPr.append(_w_el("gridSpan", val="2"))
+        tcB = _w_el("tcBorders")
+        tcB.append(_w_el("bottom" if is_top else "top", val="single", sz="6", space="0", color="auto"))
+        tcPr.append(tcB)
+        tc.append(tcPr)
+        tc.append(_make_paragraph(ctx, "DFBody1", ""))
+        tr.append(tc)
+        return tr
+
+    def _meta_kv_row(k: str, v: str) -> etree._Element:
+        tr = _w_el("tr")
+        for idx, txt in enumerate((k, v)):
+            tc = _w_el("tc")
+            tcPr = _w_el("tcPr")
+            tcPr.append(_w_el("tcW", w=str(col1_w if idx == 0 else col2_w), type="dxa"))
+            tc.append(tcPr)
+            tc.append(_make_paragraph(ctx, "DFBody1", txt, jc_val="left", default_bold=True))
+            tr.append(tc)
+        return tr
+
+    meta_tbl.append(_meta_border_row(True))
+    meta_tbl.append(_meta_kv_row("문서번호:", doc_no))
+    meta_tbl.append(_meta_kv_row("문서 명:", doc_title))
+    meta_tbl.append(_meta_border_row(False))
+    nodes.append(meta_tbl)
+    nodes.append(_make_paragraph(ctx, "DFBody1", ""))
+
+    entries = rev_spec.get("entries") or []
+    for e_idx, ent in enumerate(entries):
+        rows = [
+            [
+                {"text": "개정번호", "shaded": True, "bold": True},
+                {"text": "시행일자", "shaded": True, "bold": True},
+                {"text": "변경번호", "shaded": True, "bold": True},
+                {"text": "작성자", "shaded": True, "bold": True},
+            ],
+            [
+                {"text": ent.get("rev", "01")},
+                {"text": ent.get("eff_date", "서명 페이지\n확인")},
+                {"text": ent.get("change_no", "N/A")},
+                {"text": ent.get("author", "")},
+            ],
+            [
+                {"text": "항목", "shaded": True, "bold": True},
+                {"text": "변경 사항", "shaded": True, "bold": True, "col_span": 2},
+                {"text": "근거", "shaded": True, "bold": True},
+            ],
+            [
+                {"text": ent.get("items", "All")},
+                {"text": ent.get("summary", ""), "col_span": 2},
+                {"text": ent.get("reason", "최초 작성")},
+            ],
+            [
+                {"text": "", "shaded": True, "col_span": 4},
+            ],
+        ]
+        nodes.append(
+            _build_ooxml_table(
+                ctx,
+                rows,
+                col_weights=[988, 1417, 1573, 5373],
+                indent_level=1,
+                repeat_header=False,
+                has_header_row=False,
+            )
+        )
+        if e_idx < len(entries) - 1:
+            nodes.append(_make_paragraph(ctx, "DFBody1", ""))
+
+    return nodes
+
+
+def _build_canonical_toc_nodes(ctx: BuildContext) -> List[etree._Element]:
+    """Emit a clean, standard 1-level TOC field using TOCHeading + TOC1 styles."""
+    nodes: List[etree._Element] = [_make_paragraph(ctx, "TOCHeading", "목차")]
+
+    p = _w_el("p")
+    pPr = _w_el("pPr")
+    pPr.append(_w_el("pStyle", val="TOC1"))
+    p.append(pPr)
+
+    def _run_fc(ftype: str, dirty: bool = False) -> etree._Element:
+        r = _w_el("r")
+        fc = _w_el("fldChar", fldCharType=ftype)
+        if dirty:
+            fc.set(f"{W}dirty", "true")
+        r.append(fc)
+        return r
+
+    p.append(_run_fc("begin", dirty=True))
+    r_instr = _w_el("r")
+    it = _w_el("instrText")
+    it.set(f"{{{XML_URI}}}space", "preserve")
+    it.text = ' TOC \\o "1-1" \\h \\z \\u '
+    r_instr.append(it)
+    p.append(r_instr)
+    p.append(_run_fc("separate"))
+
+    r_ph = _w_el("r")
+    t = _w_el("t")
+    t.text = "목차를 업데이트하세요 (Ctrl+A 후 F9)"
+    r_ph.append(t)
+    p.append(r_ph)
+    p.append(_run_fc("end"))
+    nodes.append(p)
+
+    pb_p = _w_el("p")
+    pb_r = _w_el("r")
+    pb_r.append(_w_el("br", type="page"))
+    pb_p.append(pb_r)
+    nodes.append(pb_p)
+    return nodes
+
+
+def _rebuild_clean_footnotes(tmp_dir: Path, settings_path: Path, ctx: BuildContext) -> None:
+    """
+    Rebuild word/footnotes.xml from scratch with only system separators (-1, 0)
+    and sequential 1..N footnotes actually used in the document.
+    If zero footnotes were used, remove footnotes.xml and its settings/rels/Content_Types entries.
+    """
+    from lxml import etree
+
+    fn_path = tmp_dir / "word" / "footnotes.xml"
+    if not ctx.fn_used:
+        if fn_path.exists():
+            fn_path.unlink()
+        _remove_part_registration(tmp_dir, ("footnotes.xml",))
+        if settings_path.exists():
+            s_tree = etree.parse(str(settings_path))
+            s_root = s_tree.getroot()
+            changed = False
+            for fp in list(s_root.findall(f"{W}footnotePr")):
+                s_root.remove(fp)
+                changed = True
+            if changed:
+                s_tree.write(str(settings_path), encoding="utf-8", xml_declaration=True)
+        return
+
+    _bootstrap_footnotes_part(tmp_dir, settings_path)
+    fn_tree = etree.parse(str(fn_path))
+    fn_root = fn_tree.getroot()
+    for ch in list(fn_root):
+        if ch.get(f"{W}type") is None:
+            fn_root.remove(ch)
+
+    for pid in sorted(ctx.fn_used.keys(), key=lambda x: int(x)):
+        ftxt = ctx.fn_used[pid]["text"]
+        fn_el = _w_el("footnote", id=pid)
+        p = _w_el("p")
+        pPr = _w_el("pPr")
+        pPr.append(_w_el("pStyle", val="FootnoteText"))
+        p.append(pPr)
+
+        r_ref = _w_el("r")
+        r_ref.append(_fn_ref_rpr())
+        r_ref.append(_w_el("footnoteRef"))
+        p.append(r_ref)
+
+        _add_rich_runs(ctx, p, " " + ftxt, default_bold=False)
+        fn_el.append(p)
+        fn_root.append(fn_el)
+
+    fn_tree.write(str(fn_path), encoding="utf-8", xml_declaration=True)
+
+
+_NON_NARRATIVE_SECTION_RE = re.compile(
+    r"(?:시험\s*항목|허용\s*기준|판정\s*기준|관련\s*문서|참고\s*문헌|참고\s*자료|첨부\s*문서|별첨|부록|변경\s*이력|"
+    r"TEST\s*ITEMS|ACCEPTANCE\s*CRITERIA|INTERNAL\s*REFERENCES|REFERENCES|ATTACHMENT|APPENDIX|REVISION\s*HISTORY)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Ensure every table in the narrative body (before appendixes or trailing
+    criteria/reference/attachment sections) has a sequential `[표 N. 제목]` caption
+    immediately above it, and any figure/image has `[그림 N. 제목]` below it.
+    Also remaps `[표 M]` references in body paragraphs when table numbers shift.
+    """
+    from copy import deepcopy
+
+    out: List[Dict[str, Any]] = []
+    in_narrative_body = True
+    tbl_idx = 0
+    fig_idx = 0
+    last_heading = ""
+    tbl_remap: Dict[str, str] = {}
+
+    def _clean_caption_title(raw: str, kind: str) -> Tuple[Optional[str], str]:
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1].strip()
+        m = re.match(rf"^{kind}\s*(\d+)\s*[.:]?\s*(.*)$", s)
+        if m:
+            return m.group(1), (m.group(2).strip() or f"{kind} {m.group(1)}")
+        return None, s
+
+    i = 0
+    while i < len(blocks):
+        blk = deepcopy(blocks[i])
+        btype = blk.get("type", "paragraph")
+
+        if btype == "attachment_heading":
+            in_narrative_body = False
+            out.append(blk)
+            i += 1
+            continue
+
+        if btype == "heading":
+            lvl = int(blk.get("level", 1) or 1)
+            raw_h = strip_leading_heading_number(str(blk.get("text", "")), lvl)
+            if lvl == 1 and _NON_NARRATIVE_SECTION_RE.search(raw_h):
+                in_narrative_body = False
+            # Concise fallback title without trailing [ENGLISH] bracket
+            last_heading = re.sub(r"\s*\[[^\]]+\]\s*$", "", raw_h).strip() or raw_h
+            out.append(blk)
+            i += 1
+            continue
+
+        should_number = blk.get("numbered")
+        if should_number is None:
+            should_number = in_narrative_body
+
+        if should_number and btype == "table":
+            tbl_idx += 1
+            # Check if previous emitted block was a caption for this table
+            if out and out[-1].get("type") == "caption":
+                old_num, title = _clean_caption_title(str(out[-1].get("text", "")), "표")
+                if old_num and old_num != str(tbl_idx):
+                    tbl_remap[old_num] = str(tbl_idx)
+                out[-1]["text"] = f"[표 {tbl_idx}. {title}]"
+            else:
+                title = str(blk.get("title") or last_heading or f"표 {tbl_idx}").strip()
+                out.append({"type": "caption", "text": f"[표 {tbl_idx}. {title}]"})
+            out.append(blk)
+            i += 1
+            continue
+
+        if should_number and btype in ("figure", "image"):
+            fig_idx += 1
+            out.append(blk)
+            # If next block is already a figure caption, normalize it; otherwise append below figure
+            if i + 1 < len(blocks) and blocks[i + 1].get("type") == "caption":
+                _, ftitle = _clean_caption_title(str(blocks[i + 1].get("text", "")), "그림")
+                cap_blk = deepcopy(blocks[i + 1])
+                cap_blk["text"] = f"[그림 {fig_idx}. {ftitle}]"
+                out.append(cap_blk)
+                i += 2
+            else:
+                ftitle = str(blk.get("title") or last_heading or f"그림 {fig_idx}").strip()
+                out.append({"type": "caption", "text": f"[그림 {fig_idx}. {ftitle}]"})
+                i += 1
+            continue
+
+        out.append(blk)
+        i += 1
+
+    if tbl_remap:
+        def _repl_tbl_ref(m: re.Match) -> str:
+            old_n = m.group(1)
+            new_n = tbl_remap.get(old_n, old_n)
+            return f"[표 {new_n}]"
+
+        for blk in out:
+            if blk.get("type") == "paragraph" and blk.get("text"):
+                blk["text"] = re.sub(r"\[표\s*(\d+)\]", _repl_tbl_ref, str(blk["text"]))
+
+    return out
+
+
+def _create_blank_a4_template(dst_path: Path) -> Path:
+    """Create a clean A4 fallback .docx template when presets/ has no .docx files."""
+    from docx import Document
+    from docx.shared import Mm
+
+    doc = Document()
+    for sec in doc.sections:
+        sec.page_width = Mm(210)
+        sec.page_height = Mm(297)
+        sec.top_margin = Mm(25)
+        sec.bottom_margin = Mm(25)
+        sec.left_margin = Mm(22)
+        sec.right_margin = Mm(22)
+    doc.save(str(dst_path))
+    return dst_path
+
+
+def build_docx_from_spec(
+    spec: Dict[str, Any],
+    output_path: Path,
+    base_template_path: Optional[Path] = None,
+    header_label: Optional[str] = None,
+    run_word_com: bool = True,
+    export_pdf_preview: bool = False,
+) -> Dict[str, Any]:
+    """
+    Assemble a Clean-Slate Style-First OOXML .docx inheriting page layout & headers/logos
+    from base_template_path (or first .docx in presets/, or a generated blank A4 template),
+    rebuild canonical styles and numbering, populate blocks/footnotes/revision history,
+    run OOXML validation, and optionally invoke local MS Word COM.
+    """
+    from lxml import etree
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="docuforge_docx_"))
+    template_docx: Optional[Path] = (
+        base_template_path if (base_template_path and base_template_path.exists()) else None
+    )
+    if template_docx is None:
+        avail_presets = list_preset_files()
+        if avail_presets:
+            template_docx = PRESETS_DIR / avail_presets[0]
+        else:
+            template_docx = _create_blank_a4_template(tmp_dir / "_blank_fallback.docx")
+
+    try:
+        with zipfile.ZipFile(template_docx, "r") as zf:
+            zf.extractall(tmp_dir)
+        (tmp_dir / "_blank_fallback.docx").unlink(missing_ok=True)
+
+        # 1. Extract design tokens & prune legacy junk parts
+        tokens = extract_design_tokens(tmp_dir)
+        _prune_legacy_parts(tmp_dir)
+
+        # 2. Rebuild canonical styles.xml & numbering.xml
+        styles_root = build_canonical_styles_xml(tokens)
+        etree.ElementTree(styles_root).write(
+            str(tmp_dir / "word" / "styles.xml"), encoding="utf-8", xml_declaration=True
+        )
+        _ensure_part_registered(tmp_dir, _STYLES_RELS_TYPE, "styles.xml", "/word/styles.xml", _STYLES_CONTENT_TYPE)
+
+        num_root = build_canonical_numbering_xml(tokens)
+        etree.ElementTree(num_root).write(
+            str(tmp_dir / "word" / "numbering.xml"), encoding="utf-8", xml_declaration=True
+        )
+        _ensure_part_registered(tmp_dir, _NUM_RELS_TYPE, "numbering.xml", "/word/numbering.xml", _NUM_CONTENT_TYPE)
+
+        valid_style_ids = {
+            s.get(f"{W}styleId"): s.get(f"{W}type")
+            for s in styles_root.findall(f"{W}style")
+            if s.get(f"{W}styleId") and s.get(f"{W}type")
+        }
+        _normalize_headers_footers(tmp_dir, valid_style_ids)
+
+        doc_title = spec.get("document_title") or "보고서"
+        include_toc = bool(spec.get("include_toc", True))
+        settings_path = tmp_dir / "word" / "settings.xml"
+
+        fn_text_map: Dict[str, str] = {}
+        for fn_item in spec.get("footnotes") or []:
+            lid = str(fn_item.get("id", "")).strip()
+            ftxt = str(fn_item.get("text", "")).strip()
+            if lid and ftxt and lid not in fn_text_map:
+                fn_text_map[lid] = ftxt
+
+        ctx = BuildContext(
+            tokens=tokens,
+            fn_enabled=False,
+            fn_text_map=fn_text_map,
+            allow_highlight=False,
+        )
+
+        # 3. Preserve exemplar header*.xml / footer*.xml untouched unless header_label is explicitly overridden
+        if header_label:
+            for hdr_file in tmp_dir.glob("word/header*.xml"):
+                h_tree = etree.parse(str(hdr_file))
+                h_root = h_tree.getroot()
+                tbl = h_root.find(f".//{W}tbl")
+                if tbl is not None:
+                    tcs = tbl.findall(f"./{W}tr/{W}tc")
+                    if len(tcs) >= 2:
+                        ps = tcs[1].findall(f"./{W}p")
+                        if len(ps) >= 1:
+                            for ch in list(ps[0]):
+                                if ch.tag != f"{W}pPr":
+                                    ps[0].remove(ch)
+                            _add_rich_runs(ctx, ps[0], header_label, default_bold=False)
+                        if len(ps) >= 2:
+                            for ch in list(ps[1]):
+                                if ch.tag != f"{W}pPr":
+                                    ps[1].remove(ch)
+                            _add_rich_runs(ctx, ps[1], doc_title, default_bold=True)
+                h_tree.write(str(hdr_file), encoding="utf-8", xml_declaration=True)
+
+        # 4. Rebuild word/document.xml body (Style-First)
+        doc_xml_path = tmp_dir / "word" / "document.xml"
+        doc_tree = etree.parse(str(doc_xml_path))
+        doc_root = doc_tree.getroot()
+        body = doc_root.find(f"./{W}body")
+        orig_children = list(body)
+
+        sect_pr = orig_children[-1] if orig_children and orig_children[-1].tag == f"{W}sectPr" else _w_el("sectPr")
+        toc_nodes = _build_canonical_toc_nodes(ctx) if include_toc else []
+
+        body.clear()
+        for tn in toc_nodes:
+            body.append(tn)
+
+        ctx.fn_enabled = bool(fn_text_map)
+        ctx.allow_highlight = True
+
+        normalized_blocks = _normalize_body_captions_and_refs(spec.get("blocks") or [])
+        for blk in normalized_blocks:
+            btype = blk.get("type", "paragraph")
+            if btype == "heading":
+                lvl = max(1, min(4, int(blk.get("level", 1) or 1)))
+                txt = strip_leading_heading_number(blk.get("text", ""), lvl)
+                h_style = {1: "Heading1", 2: "Heading2", 3: "Heading3", 4: "Heading4"}[lvl]
+                body.append(_make_paragraph(ctx, h_style, txt))
+
+            elif btype == "attachment_heading":
+                body.append(_build_attachment_heading_node(ctx, blk.get("text", "")))
+
+            elif btype == "caption":
+                body.append(_make_paragraph(ctx, "DFCaption", blk.get("text", ""), default_bold=bool(blk.get("bold", False))))
+
+            elif btype == "paragraph":
+                ilvl = int(blk.get("indent_level", 3) or 3)
+                p_style = (
+                    "DFBody1"
+                    if ilvl <= 1
+                    else ("DFBody2" if ilvl == 2 else ("DFBody3" if ilvl == 3 else "DFBody4"))
+                )
+                body.append(
+                    _make_paragraph(
+                        ctx,
+                        p_style,
+                        blk.get("text", ""),
+                        jc_val=blk.get("align"),
+                        default_bold=bool(blk.get("bold", False)),
+                    )
+                )
+
+            elif btype == "bullets":
+                b_style = blk.get("style", "dash")
+                l_style = "DFBulletDot" if b_style == "dot" else "DFBulletDash"
+                for item in blk.get("items") or []:
+                    body.append(_make_paragraph(ctx, l_style, str(item)))
+
+            elif btype == "table":
+                if len(body) > 0 and body[-1].tag == f"{W}tbl":
+                    body.append(_make_paragraph(ctx, "DFBody1", ""))
+                has_hdr = bool(blk.get("has_header_row", False))
+                body.append(
+                    _build_ooxml_table(
+                        ctx=ctx,
+                        rows_raw=blk.get("rows") or [],
+                        col_weights=blk.get("col_weights"),
+                        indent_level=int(blk.get("indent_level", 2) or 2),
+                        repeat_header=bool(blk.get("repeat_header", True)),
+                        has_header_row=has_hdr,
+                        outer_double=bool(blk.get("outer_double", False)),
+                        row_heights=blk.get("row_heights"),
+                    )
+                )
+
+            elif btype in ("figure", "image"):
+                fig_desc = str(blk.get("alt") or blk.get("title") or "그림 삽입 위치").strip()
+                body.append(_make_paragraph(ctx, "DFBody1", f"[그림 영역: {fig_desc}]", jc_val="center"))
+
+            elif btype == "page_break":
+                pb_p = _w_el("p")
+                pb_r = _w_el("r")
+                pb_r.append(_w_el("br", type="page"))
+                pb_p.append(pb_r)
+                body.append(pb_p)
+
+        rev_hist = spec.get("revision_history")
+        if rev_hist and rev_hist.get("entries"):
+            for rn in _build_revision_history_nodes(ctx, rev_hist):
+                body.append(rn)
+
+        ctx.fn_enabled = False
+        body.append(_make_paragraph(ctx, "DFBody1", ""))
+        body.append(sect_pr)
+        doc_tree.write(str(doc_xml_path), encoding="utf-8", xml_declaration=True)
+
+        # 5. Rebuild clean footnotes (or remove if none used)
+        _rebuild_clean_footnotes(tmp_dir, settings_path, ctx)
+
+        # 6. Ensure <w:updateFields w:val="true"/> in word/settings.xml
+        if settings_path.exists():
+            s_tree = etree.parse(str(settings_path))
+            s_root = s_tree.getroot()
+            if s_root.find(f"./{W}updateFields") is None:
+                _insert_setting_element(s_root, _w_el("updateFields", val="true"))
+            s_tree.write(str(settings_path), encoding="utf-8", xml_declaration=True)
+
+        # 7. Zip with forward slashes
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if output_path.exists():
+            output_path.unlink()
+
+        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for f in tmp_dir.rglob("*"):
+                if f.is_file():
+                    arcname = f.relative_to(tmp_dir).as_posix()
+                    zout.write(f, arcname)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 8. Pure-Python OOXML preflight integrity gate
+    ooxml_errors = validate_docx_ooxml(output_path)
+    if ooxml_errors:
+        raise RuntimeError("OOXML 무결성 검증 실패: " + " | ".join(ooxml_errors[:5]))
+
+    com_info: Dict[str, Any] = {"word_com_updated": False, "word_com_corrupt": False, "pdf_preview": None}
+    if run_word_com:
+        com_info = update_docx_via_word_com(output_path, export_pdf=export_pdf_preview)
+        if com_info.get("word_com_corrupt"):
+            raise RuntimeError(f"MS Word 파일 손상 감지: {com_info.get('word_com_error')}")
+    return com_info
+
+
+def update_docx_via_word_com(docx_path: Path, export_pdf: bool = False) -> Dict[str, Any]:
+    """Use local MS Word COM in background to verify integrity and refresh TOC & page fields (preserving styles)."""
+    info: Dict[str, Any] = {"word_com_updated": False, "word_com_corrupt": False, "pdf_preview": None}
+    word = None
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
+        doc = word.Documents.Open(str(docx_path.resolve()), ReadOnly=False, OpenAndRepair=False)
+        doc.Fields.Update()
+        for toc in doc.TablesOfContents:
+            toc.Update()
+        if export_pdf:
+            pdf_out = docx_path.with_suffix(".pdf")
+            doc.ExportAsFixedFormat(str(pdf_out.resolve()), 17)
+            info["pdf_preview"] = str(pdf_out)
+        doc.Save()
+        doc.Close(False)
+        info["word_com_updated"] = True
+    except Exception as e:
+        err_str = str(e)
+        info["word_com_error"] = err_str
+        if "-2146822496" in err_str or "손상" in err_str or "corrupt" in err_str.lower():
+            info["word_com_corrupt"] = True
+    finally:
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception:
+                pass
+        try:
+            import pythoncom
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+    return info

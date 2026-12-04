@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1379.9040833333333 899.4999999999999" width="1379.9040833333333" height="899.4999999999999" style="--bg:#FFFFFF;--fg:#1E293B;--line:#64748B;--muted:#475569;--surface:#F8FAFC;--border:#CBD5E1;background:var(--bg)">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap');
+  text { font-family: 'Inter', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="U" data-to="FE" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="1193.7000833333336,468.2000000000001 1193.7000833333336,511.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="FE" data-to="MAIN" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="HTTP 요청 (파일 선택, 생성 시작)" points="1144.965416666667,548.5 1144.965416666667,589.1 1081.7524166666667,589.1 1081.7524166666667,645.4 1012.6764166666668,645.4 1012.6764166666668,669.4" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="MAIN" data-to="PARSER" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="파일 메타 확인" points="943.8590833333334,706.3 943.8590833333334,742.3 865.0315833333334,742.3 865.0315833333334,786.5999999999999 517.0090833333334,786.5999999999999 517.0090833333334,810.5999999999999" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="MAIN" data-to="ROUTER" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="신규/개정 자동 판별" points="1012.6764166666668,706.3 1012.6764166666668,742.3 1033.2647500000003,742.3 1033.26475,810.5999999999999" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="MAIN" data-to="ORCH" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="작업 지시" points="909.4504166666668,669.4 909.4504166666668,657.4 614.7027500000002,657.4 614.7027500000002,528.2 600.7615500000002,528.2 600.7615500000002,395.3" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ORCH" data-to="PARSER" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="모든 문서 텍스트/표 정밀 추출" points="498.61835000000013,395.3 498.61835000000013,431.30000000000007 121.5,431.30000000000007 121.5,786.5999999999999 443.25175,786.5999999999999 443.25175,810.5999999999999" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ORCH" data-to="AI" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="프롬프트 조립 후 AI 호출" points="532.6660833333335,358.40000000000003 532.6660833333335,112.9 708.9352333333335,112.9 708.9352333333335,76.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="AI" data-to="SPEC" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="Universal: antigravity_cli.py / 외부 API" points="741.4674833333335,76.9 741.4674833333335,181.2 795.5973166666668,181.2 795.5973166666668,193.2" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="AI" data-to="SPEC" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="HeyGC: llm_client.py + heygc/llm.py" points="773.9997333333334,76.9 773.9997333333334,112.9 934.5994833333335,112.9 934.5994833333335,181.2 880.46965,181.2 880.46965,193.2" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="SPEC" data-to="ORCH" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="설계도 불량 검사" points="795.5973166666668,230.10000000000002 795.5973166666668,290.1 664.7629166666669,290.1 664.7629166666669,358.40000000000003 617.7854166666668,358.40000000000003 617.7854166666668,358.40000000000003" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ORCH" data-to="DOCX" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="Word 조립" points="549.6899500000002,395.3 549.6899500000002,443.30000000000007 415.39187500000014,443.30000000000007 415.39187500000014,511.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="DOCX" data-to="STYLE" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="서식/번호 복제 (Universal)" points="352.10812500000014,548.5 352.10812500000014,633.4 284.3080000000001,633.4 284.3080000000001,713.6999999999999" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="DOCX" data-to="VAL" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="XML 구조 검수 (Universal)" points="415.39187500000014,548.5 415.39187500000014,633.4 483.1920000000001,633.4 483.1920000000001,713.6999999999999" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ORCH" data-to="OFF" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="Excel/PPT 조립" points="651.8331500000002,395.3 651.8331500000002,419.30000000000007 820.2112500000001,419.30000000000007 820.2112500000001,511.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="SPEC" data-to="AUDIT" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="수치 실존 교차검증" points="880.46965,230.10000000000002 880.46965,266.1 978.2677500000001,266.1 978.2677500000001,358.40000000000003" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="DOCX" data-to="OUT" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="415.39187500000014,548.5 415.39187500000014,566.5 783.8265833333335,566.5 783.8265833333335,584.5" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="OFF" data-to="OUT" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="820.2112500000001,548.5 820.2112500000001,566.5 783.8265833333335,566.5 783.8265833333335,584.5" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="AUDIT" data-to="MAIN" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="978.2677500000001,395.3 978.2677500000001,669.4" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="OUT" data-to="MAIN" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="783.8265833333335,621.4 783.8265833333335,645.4 943.8590833333334,645.4 943.8590833333334,669.4" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="MAIN" data-to="FE" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="결과 화면 표시 및 다운로드" points="1047.0850833333334,669.4 1047.0850833333334,657.4 1254.4404166666668,657.4 1254.4404166666668,613.1 1242.4347500000003,613.1 1242.4347500000003,548.5" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<g class="edge-label" data-from="FE" data-to="MAIN" data-label="HTTP 요청 (파일 선택, 생성 시작)">
+  <rect x="990.2524166666667" y="596.1" width="182.18800000000005" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="1081.3464166666668" y="611.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">HTTP 요청 (파일 선택, 생성 시작)</text>
+</g>
+<g class="edge-label" data-from="MAIN" data-to="PARSER" data-label="파일 메타 확인">
+  <rect x="818.5315833333334" y="749.3" width="92.49400000000003" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="864.7785833333335" y="764.4499999999999" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">파일 메타 확인</text>
+</g>
+<g class="edge-label" data-from="MAIN" data-to="ROUTER" data-label="신규/개정 자동 판별">
+  <rect x="973.2647500000002" y="749.3" width="119.22400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="1032.8767500000001" y="764.4499999999999" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">신규/개정 자동 판별</text>
+</g>
+<g class="edge-label" data-from="MAIN" data-to="ORCH" data-label="작업 지시">
+  <rect x="581.2027500000002" y="535.2" width="66.952" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="614.6787500000002" y="550.35" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">작업 지시</text>
+</g>
+<g class="edge-label" data-from="ORCH" data-to="PARSER" data-label="모든 문서 텍스트/표 정밀 추출">
+  <rect x="36" y="640.4" width="170.30800000000005" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="121.15400000000002" y="655.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">모든 문서 텍스트/표 정밀 추출</text>
+</g>
+<g class="edge-label" data-from="ORCH" data-to="AI" data-label="프롬프트 조립 후 AI 호출">
+  <rect x="461.6660833333335" y="297.1" width="141.20200000000003" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="532.2670833333335" y="312.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">프롬프트 조립 후 AI 호출</text>
+</g>
+<g class="edge-label" data-from="AI" data-to="SPEC" data-label="Universal: antigravity_cli.py / 외부 API">
+  <rect x="642.4674833333335" y="119.9" width="197.632" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="741.2834833333335" y="135.05" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">Universal: antigravity_cli.py / 외부 API</text>
+</g>
+<g class="edge-label" data-from="AI" data-to="SPEC" data-label="HeyGC: llm_client.py + heygc/llm.py">
+  <rect x="844.0994833333335" y="119.9" width="180.406" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="934.3024833333335" y="135.05" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">HeyGC: llm_client.py + heygc/llm.py</text>
+</g>
+<g class="edge-label" data-from="SPEC" data-to="ORCH" data-label="설계도 불량 검사">
+  <rect x="612.2629166666669" y="297.1" width="104.37400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="664.4499166666669" y="312.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">설계도 불량 검사</text>
+</g>
+<g class="edge-label" data-from="ORCH" data-to="DOCX" data-label="Word 조립">
+  <rect x="380.89187500000014" y="450.30000000000007" width="68.73400000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="415.25887500000016" y="465.45000000000005" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">Word 조립</text>
+</g>
+<g class="edge-label" data-from="DOCX" data-to="STYLE" data-label="서식/번호 복제 (Universal)">
+  <rect x="210.30800000000005" y="640.4" width="147.736" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="284.17600000000004" y="655.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">서식/번호 복제 (Universal)</text>
+</g>
+<g class="edge-label" data-from="DOCX" data-to="VAL" data-label="XML 구조 검수 (Universal)">
+  <rect x="410.1920000000001" y="640.4" width="145.954" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="483.1690000000001" y="655.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">XML 구조 검수 (Universal)</text>
+</g>
+<g class="edge-label" data-from="ORCH" data-to="OFF" data-label="Excel/PPT 조립">
+  <rect x="772.7112500000001" y="426.30000000000007" width="94.87000000000003" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="820.1462500000001" y="441.45000000000005" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">Excel/PPT 조립</text>
+</g>
+<g class="edge-label" data-from="SPEC" data-to="AUDIT" data-label="수치 실존 교차검증">
+  <rect x="919.7677500000002" y="273.1" width="116.25400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="977.8947500000002" y="288.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">수치 실존 교차검증</text>
+</g>
+<g class="edge-label" data-from="MAIN" data-to="FE" data-label="결과 화면 표시 및 다운로드">
+  <rect x="1176.4404166666668" y="620.1" width="155.45800000000003" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="1254.1694166666668" y="635.25" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">결과 화면 표시 및 다운로드</text>
+</g>
+<g class="node" data-id="U" data-label="사용자 (화면 클릭)" data-shape="rectangle">
+  <rect x="1114.9270833333335" y="431.3000000000001" width="157.546" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1193.7000833333334" y="449.7500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">사용자 (화면 클릭)</text>
+</g>
+<g class="node" data-id="FE" data-label="1. 화면 담당: app/static/ (index.html + app.js)" data-shape="rectangle">
+  <rect x="1047.4960833333334" y="511.6" width="292.4079999999999" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1193.7000833333334" y="530.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">1. 화면 담당: app/static/ (index.html + app.js)</text>
+</g>
+<g class="node" data-id="MAIN" data-label="2. 총괄 접수처: app/main.py" data-shape="rectangle">
+  <rect x="875.0417500000001" y="669.4" width="206.45199999999994" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="978.2677500000001" y="687.85" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">2. 총괄 접수처: app/main.py</text>
+</g>
+<g class="node" data-id="PARSER" data-label="3. 자료 해독가: app/parser.py" data-shape="rectangle">
+  <rect x="369.4944166666667" y="810.5999999999999" width="221.272" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="480.13041666666675" y="829.05" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">3. 자료 해독가: app/parser.py</text>
+</g>
+<g class="node" data-id="ROUTER" data-label="4. 상황 판단관: app/auto_router.py" data-shape="rectangle">
+  <rect x="908.54975" y="810.5999999999999" width="249.42999999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1033.26475" y="829.05" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">4. 상황 판단관: app/auto_router.py</text>
+</g>
+<g class="node" data-id="ORCH" data-label="5. 총괄 지휘자: app/orchestrator.py" data-shape="rectangle">
+  <rect x="447.54675000000015" y="358.40000000000003" width="255.35799999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="575.2257500000002" y="376.85" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">5. 총괄 지휘자: app/orchestrator.py</text>
+</g>
+<g class="node" data-id="AI" data-label="6. AI 연결 담당" data-shape="rectangle">
+  <rect x="676.4029833333335" y="40" width="130.129" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="741.4674833333335" y="58.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">6. AI 연결 담당</text>
+</g>
+<g class="node" data-id="SPEC" data-label="중간 설계도 (DocumentSpec JSON)" data-shape="rectangle">
+  <rect x="710.7249833333334" y="193.2" width="254.61699999999996" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="838.0334833333334" y="211.64999999999998" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">중간 설계도 (DocumentSpec JSON)</text>
+</g>
+<g class="node" data-id="DOCX" data-label="7A. Word 공장: app/docx_engine.py" data-shape="rectangle">
+  <rect x="288.82437500000015" y="511.6" width="253.13499999999996" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="415.39187500000014" y="530.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">7A. Word 공장: app/docx_engine.py</text>
+</g>
+<g class="node" data-id="STYLE" data-label="app/style_builder.py" data-shape="rectangle">
+  <rect x="202.94150000000008" y="713.6999999999999" width="162.73300000000003" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="284.3080000000001" y="732.15" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">app/style_builder.py</text>
+</g>
+<g class="node" data-id="VAL" data-label="app/ooxml_validator.py" data-shape="rectangle">
+  <rect x="393.67450000000014" y="713.6999999999999" width="179.03499999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="483.1920000000001" y="732.15" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">app/ooxml_validator.py</text>
+</g>
+<g class="node" data-id="OFF" data-label="7B. Excel/PPT 공장: app/office_builders.py" data-shape="rectangle">
+  <rect x="672.1547500000001" y="511.6" width="296.1129999999999" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="820.2112500000001" y="530.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">7B. Excel/PPT 공장: app/office_builders.py</text>
+</g>
+<g class="node" data-id="AUDIT" data-label="8. 품질 감사관: app/auditor.py" data-shape="rectangle">
+  <rect x="867.6317500000001" y="358.40000000000003" width="221.27199999999996" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="978.2677500000001" y="376.85" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">8. 품질 감사관: app/auditor.py</text>
+</g>
+<g class="node" data-id="OUT" data-label="완성 문서 (.docx / .xlsx / .pptx)" data-shape="rectangle">
+  <rect x="674.6725833333335" y="584.5" width="218.308" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="783.8265833333335" y="602.95" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">완성 문서 (.docx / .xlsx / .pptx)</text>
+</g>
+</svg>
