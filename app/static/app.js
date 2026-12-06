@@ -136,10 +136,9 @@ function renderApiModelSection() {
 
   if (!hasConnectedApi()) {
     modelRow.style.display = "none";
-    modelHint.style.display = "none";
     notice.hidden = false;
     $("noEngineNoticeText").textContent =
-      "등록된 API 키가 없습니다. 설정에서 Gemini·Claude·OpenAI 또는 사내 API 키를 등록해 주세요.";
+      "등록된 API 키가 없습니다. 설정에서 API 키를 등록해 주세요.";
 
     dot.className = "status-dot dot-amber";
     lbl.textContent = "API 키 미등록";
@@ -151,7 +150,6 @@ function renderApiModelSection() {
 
   notice.hidden = true;
   modelRow.style.display = "flex";
-  modelHint.style.display = "block";
 
   const label = apiProviderLabel();
   dot.className = "status-dot dot-green";
@@ -314,12 +312,11 @@ async function initApp() {
 }
 
 function applySettingsToInputs(initial = false) {
-  const s = state.settings || {};
-  if (!$("authorInput").value || initial) {
-    $("authorInput").value = s.default_author || "";
-  }
-  if (!$("outputDirInput").value || initial) {
-    $("outputDirInput").value = s.default_output_dir || "";
+  // Keep author, output directory, and filename empty by default unless explicitly entered/selected
+  if (initial) {
+    $("authorInput").value = "";
+    $("outputDirInput").value = "";
+    $("outputFilenameInput").value = "";
   }
 }
 
@@ -584,10 +581,7 @@ function renderSlotFiles() {
 
     if (files.length === 0) {
       wrap.classList.add("is-empty");
-      const emptyText = slot === "target_draft"
-        ? "비워두면 신규 제정(01)으로 작성됩니다 · 클릭하여 선택"
-        : "여기를 클릭하거나 [파일 선택]을 눌러 파일을 추가하세요";
-      wrap.innerHTML = `<span class="chip-empty-text">${emptyText}</span>`;
+      wrap.innerHTML = `<span class="chip-empty-text">+ 파일 추가</span>`;
       continue;
     }
 
@@ -690,20 +684,11 @@ function renderRoutingBanner() {
     $("prevEffDate").value = "";
   }
 
-  if (rev.author && !$("authorInput").value) {
-    $("authorInput").value = rev.author;
-  }
-
   const st = r.style_source || {};
   const styleText = cleanStyleLabel(st.description);
   const cascade = $("styleCascade");
   cascade.textContent = styleText;
   cascade.title = styleText;
-
-  // Auto-populate suggested filename unless user manually edited it
-  if (!state.userTouchedFilename) {
-    $("outputFilenameInput").value = r.suggested_filename || "";
-  }
 
   const rec = r.format_recommendation || { recommended: "docx", reason: "" };
   $("recReason").textContent = rec.reason || "";
@@ -1402,6 +1387,40 @@ function bindEvents() {
     if (on) setTimeout(() => $("setCustomBaseUrl").focus(), 60);
   });
   $("setCustomBaseUrl").addEventListener("input", updateApiDetectBadge);
+
+  // Theme Toggle (Light Default + Dark Mode)
+  initThemeToggle();
+}
+
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  if (isDark) {
+    document.documentElement.setAttribute("data-theme", "dark");
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+  const btn = $("btnThemeToggle");
+  if (btn) {
+    btn.setAttribute("aria-pressed", String(isDark));
+    btn.title = isDark ? "라이트 모드로 전환" : "다크 모드로 전환";
+  }
+}
+
+function initThemeToggle() {
+  let saved = "light";
+  try {
+    if (localStorage.getItem("docuforge_theme") === "dark") saved = "dark";
+  } catch (_) {}
+  applyTheme(saved);
+  const btn = $("btnThemeToggle");
+  if (!btn) return;
+  btn.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    applyTheme(next);
+    try {
+      localStorage.setItem("docuforge_theme", next);
+    } catch (_) {}
+  });
 }
 
 /* ----------------------------- Utils ----------------------------- */
