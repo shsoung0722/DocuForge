@@ -1,0 +1,150 @@
+name: Build & Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Checkout source code
+        uses: actions/checkout@v4
+
+      - name: 2. Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 3. Bundle portable Python runtime & install dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pyExe = (python -c "import sys; print(sys.executable)").Trim()
+          $pyRoot = Split-Path -Parent $pyExe
+          $bundleRoot = Join-Path $PWD "dist\DocuForge"
+          $bundlePy = Join-Path $bundleRoot "python"
+
+          New-Item -ItemType Directory -Force -Path $bundlePy | Out-Null
+          Copy-Item -Path "$pyRoot\*" -Destination $bundlePy -Recurse -Force
+
+          # Remove development-only files from bundled Python (keep tcl & Lib\tkinter!)
+          $removeDirs = @(
+            "Doc",
+            "include",
+            "libs",
+            "Tools",
+            "Lib\test",
+            "Lib\idlelib",
+            "Lib\turtledemo",
+            "Lib\ensurepip"
+          )
+          foreach ($rel in $removeDirs) {
+            $target = Join-Path $bundlePy $rel
+            if (Test-Path $target) {
+              Remove-Item -Path $target -Recurse -Force
+            }
+          }
+
+          # Install DocuForge runtime dependencies directly into the portable Python
+          $portablePyExe = Join-Path $bundlePy "python.exe"
+          & $portablePyExe -m pip install --upgrade pip --no-cache-dir
+          & $portablePyExe -m pip install --no-cache-dir --no-warn-script-location -r requirements-portable.txt
+
+          # Remove pip/wheel caches and __pycache__ to keep the ZIP compact
+          Get-ChildItem -Path $bundlePy -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force
+
+      - name: 4. Copy DocuForge application files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleRoot = Join-Path $PWD "dist\DocuForge"
+
+          Copy-Item -Path "app" -Destination (Join-Path $bundleRoot "app") -Recurse -Force
+          Get-ChildItem -Path (Join-Path $bundleRoot "app") -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $bundleRoot "presets") | Out-Null
+          if (Test-Path "presets\.gitkeep") {
+            Copy-Item -Path "presets\.gitkeep" -Destination (Join-Path $bundleRoot "presets\.gitkeep") -Force
+          }
+
+          $rootFiles = @(
+            "run_app.pyw",
+            "DocuForge 실행.vbs",
+            "README.md",
+            "Docuforge.png"
+          )
+          foreach ($file in $rootFiles) {
+            if (Test-Path $file) {
+              Copy-Item -Path $file -Destination (Join-Path $bundleRoot $file) -Force
+            }
+          }
+
+      - name: 5. Smoke-test portable bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+
+          $bundleRoot = Join-Path $PWD "dist\DocuForge"
+          $portablePyExe = Join-Path $bundleRoot "python\python.exe"
+
+          & $portablePyExe -I -c "
+          import sys
+          sys.path.insert(0, r'$bundleRoot')
+          import tkinter, tkinter.filedialog
+          import fastapi, uvicorn, httpx
+          from google import genai
+          import openai
+          import docx, lxml.etree, pymupdf, openpyxl, pptx, extract_msg, bs4, markdownify
+          import pythoncom, win32com.client
+          import app.main
+          print('Smoke test passed! Python:', sys.executable)
+          "
+
+      - name: 6. Create UTF-8 ZIP archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = "-$($env:GITHUB_REF_NAME)"
+          }
+          $zipName = "DocuForge$tag-Windows-Portable.zip"
+          $zipPath = Join-Path $PWD "dist\$zipName"
+
+          python -c "
+          import pathlib, zipfile
+          src = pathlib.Path(r'$PWD\dist\DocuForge')
+          dst = pathlib.Path(r'$zipPath')
+          with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in sorted(src.rglob('*')):
+                  if p.is_file():
+                      arcname = pathlib.Path('DocuForge') / p.relative_to(src)
+                      zf.write(p, arcname.as_posix())
+          print(f'Created {dst} ({dst.stat().st_size / (1024*1024):.1f} MB)')
+          "
+
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 7. Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 14
+
+      - name: 8. Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_PATH }}
+          generate_release_notes: true

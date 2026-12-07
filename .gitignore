@@ -2,6 +2,7 @@
 .venv/
 __pycache__/
 *.py[cod]
+dist/
 
 # 개인 설정(API 키 포함), 작업 이력, 출력 결과물
 workspaces/
