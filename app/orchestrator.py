@@ -4,7 +4,7 @@ import re
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import (
     DEFAULT_DOC_PROFILE,
@@ -202,6 +202,9 @@ def validate_document_spec(
             rows = blk.get("rows") or []
             if isinstance(rows, list) and len(rows) > 0:
                 valid_blocks += 1
+        elif btype in ("figure", "image"):
+            if blk.get("image_id") or blk.get("title") or blk.get("caption") or blk.get("alt"):
+                valid_blocks += 1
 
     if valid_blocks == 0:
         raise ValueError("생성된 문서 설계도에 유효한 본문 텍스트나 표가 없습니다.")
@@ -370,6 +373,56 @@ def _build_detail_guidance(
     return "\n".join(header_lines), "\n".join(tail_lines)
 
 
+def _collect_figure_catalog(parsed_slots: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Collect PDF figure catalogs strictly from source_data (①) and reference (④) slots."""
+    out: List[Dict[str, Any]] = []
+    for skey in ("source_data", "reference"):
+        for d in (parsed_slots or {}).get(skey) or []:
+            for fig in d.get("figure_catalog") or []:
+                if isinstance(fig, dict) and fig.get("figure_id"):
+                    out.append(fig)
+    return out
+
+
+def _build_figure_prompt_guidance(
+    figure_catalog: List[Dict[str, Any]],
+    detail_level: str,
+) -> str:
+    """Build JSON placement rules and a lean Figure Catalog Index for Reduce-stage authoring."""
+    from app.pdf_figures import format_figure_anchor
+
+    lvl = normalize_detail_level(detail_level)
+    if lvl == "concise":
+        count_guide = "문서 전체 8~12개 이내로 핵심 대표 도해만 엄선"
+    elif lvl == "detailed":
+        count_guide = "문서 전체 20~35개 범위에서 절차·화면·도면 설명에 유익한 도해를 충실히 배치"
+    else:
+        count_guide = "문서 전체 15~25개 내외로 본문 이해에 꼭 필요한 설비 도면·HMI 화면을 균형 있게 배치"
+
+    index_lines: List[str] = []
+    total_chars = 0
+    for fig in figure_catalog[:250]:
+        line = "- " + format_figure_anchor(fig)
+        if total_chars + len(line) + 1 > 18_000:
+            index_lines.append(f"- ...(외 {len(figure_catalog) - len(index_lines)}건 생략)")
+            break
+        index_lines.append(line)
+        total_chars += len(line) + 1
+
+    return "\n".join([
+        "\n[원천 PDF 도해 자동 삽입 규칙 — Word(.docx) 전용]:",
+        "- 아래 카탈로그에 있는 원천 도해(`image_id`) 중 본문 설명(설비 개요·주요 구성품·공정 계통도·HMI 조작 화면·유지보수 절차 등)에 실제로 도움이 되는 항목을 선택해 `blocks`의 적절한 위치에 `figure` 블록으로 배치하세요.",
+        '- 정확한 JSON 형식: `{"type": "figure", "image_id": "IMG-004", "caption": "Manipulator unit 외관 구성"}` (별도의 `caption` 블록을 뒤에 붙이지 마세요. 워드가 자동으로 `[그림 N. 제목]` 번호를 매겨 그림 바로 아래에 배치합니다.)',
+        "- 반드시 아래 목록에 실제로 존재하는 정확한 `image_id`만 사용하세요(ID 창작 절대 금지, 동일 `image_id` 중복 배치 금지).",
+        "- 표지 장식, 적합성 선언서(EU Declaration), 빈 명판, 단순 아이콘은 선택하지 마세요.",
+        f"- 권장 삽입 수량({DETAIL_LEVEL_LABELS[lvl]}): {count_guide}.",
+        "- 본문 문단에서 해당 그림을 언급할 때는 `[그림 N]` 형식을 사용하세요.",
+        "",
+        "[사용 가능한 원천 도해 카탈로그]:",
+        *index_lines,
+    ])
+
+
 def build_prompt_components(
     routing: Dict[str, Any],
     parsed_slots: Dict[str, List[Dict[str, Any]]],
@@ -379,6 +432,7 @@ def build_prompt_components(
     author_override: str,
     output_format: str,
     detail_level: str = "balanced",
+    include_figures: bool = False,
 ) -> tuple[str, List[Dict[str, Any]], str]:
     header_parts: List[str] = []
     header_parts.append("당신은 제약·바이오 GMP 및 기술 문서 작성 전문 AI 엔지니어입니다.")
@@ -469,6 +523,11 @@ def build_prompt_components(
     tail_parts.append("\n==================== 출력 JSON 스키마 지침 ====================")
     tail_parts.append(SPEC_SCHEMA_GUIDE)
 
+    if include_figures and (output_format or "").strip().lower() == "docx":
+        fig_catalog = _collect_figure_catalog(parsed_slots)
+        if fig_catalog:
+            tail_parts.append(_build_figure_prompt_guidance(fig_catalog, norm_detail))
+
     return "\n".join(header_parts), doc_entries, "\n".join(tail_parts)
 
 
@@ -500,6 +559,7 @@ def build_generation_prompt(
     author_override: str,
     output_format: str,
     detail_level: str = "balanced",
+    include_figures: bool = False,
 ) -> str:
     header_text, doc_entries, tail_text = build_prompt_components(
         routing=routing,
@@ -510,6 +570,7 @@ def build_generation_prompt(
         author_override=author_override,
         output_format=output_format,
         detail_level=detail_level,
+        include_figures=include_figures,
     )
     return _assemble_prompt_from_components(header_text, doc_entries, tail_text)
 
@@ -933,6 +994,99 @@ def _resolve_writable_output_path(out_dir: Path, safe_stem: str, fmt: str) -> tu
         raise RuntimeError(f"저장 대상 파일({primary.name})이 MS Office에 열려 있어 저장할 수 없습니다. 파일을 닫고 다시 시도해 주세요.")
 
 
+FIGURE_CATALOG_FILENAME = "figure_catalog.json"
+
+
+def _prepare_docx_figure_assets(
+    job_dir: Path,
+    spec: Dict[str, Any],
+    figure_catalog: List[Dict[str, Any]],
+    log_fn: Callable[[str], None],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """
+    Validate LLM-selected figure IDs against `figure_catalog` (dropping any hallucinated IDs),
+    lazily extract only the selected figures to `job_dir/figures`, and build `figures_summary`.
+    """
+    from app.pdf_figures import extract_selected_figures
+
+    catalog_by_id = {f["figure_id"]: f for f in figure_catalog if isinstance(f, dict) and f.get("figure_id")}
+    blocks = spec.get("blocks") or []
+    filtered_blocks: List[Dict[str, Any]] = []
+    selected_ids: List[str] = []
+    seen_ids: set[str] = set()
+    invalid_ids: List[str] = []
+
+    i = 0
+    while i < len(blocks):
+        blk = blocks[i]
+        btype = str(blk.get("type") or "").strip() if isinstance(blk, dict) else ""
+        if btype in ("figure", "image"):
+            fid = str(blk.get("image_id") or "").strip()
+            if fid and fid not in catalog_by_id:
+                invalid_ids.append(fid)
+                # Drop orphaned manual figure caption immediately following a dropped block
+                if (
+                    i + 1 < len(blocks)
+                    and isinstance(blocks[i + 1], dict)
+                    and blocks[i + 1].get("type") == "caption"
+                    and "그림" in str(blocks[i + 1].get("text") or "")
+                ):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if fid and fid not in seen_ids:
+                selected_ids.append(fid)
+                seen_ids.add(fid)
+        filtered_blocks.append(blk)
+        i += 1
+
+    if invalid_ids:
+        spec["blocks"] = filtered_blocks
+        log_fn(f"⚠ 존재하지 않는 도해 ID 제외: {', '.join(invalid_ids)}")
+
+    extracted_map: Dict[str, Dict[str, Any]] = {}
+    if selected_ids:
+        t0 = datetime.now()
+        log_fn(f"선택된 원천 도해 {len(selected_ids)}건 정밀 추출(무손실/영역 크롭) 중...")
+        extracted_map = extract_selected_figures(
+            figure_catalog,
+            selected_ids,
+            job_dir / "figures",
+            use_layout_assist=True,
+        )
+        sec = (datetime.now() - t0).total_seconds()
+        log_fn(f"원천 도해 {len(extracted_map)}건 추출 완료 ({sec:.1f}초).")
+
+    inserted_items: List[Dict[str, Any]] = []
+    seq = 0
+    for blk in spec.get("blocks") or []:
+        if not isinstance(blk, dict):
+            continue
+        if blk.get("type") in ("figure", "image"):
+            fid = str(blk.get("image_id") or "").strip()
+            asset = extracted_map.get(fid)
+            if asset:
+                seq += 1
+                cap = str(blk.get("caption") or blk.get("title") or asset.get("display_title") or "").strip()
+                inserted_items.append({
+                    "seq": seq,
+                    "figure_id": fid,
+                    "caption": cap,
+                    "source_filename": asset.get("source_filename", ""),
+                    "page": asset.get("page"),
+                    "mode": asset.get("used_extraction_mode", asset.get("extraction_mode", "")),
+                })
+
+    summary = {
+        "enabled": True,
+        "catalog_count": len(figure_catalog),
+        "inserted_count": len(inserted_items),
+        "items": inserted_items,
+    }
+    return extracted_map, summary
+
+
 def compile_spec_to_outputs(
     job_dir: Path,
     spec: Dict[str, Any],
@@ -950,6 +1104,8 @@ def compile_spec_to_outputs(
     detail_level: str = "balanced",
     parse_warnings: Optional[List[str]] = None,
     processing_note: str = "",
+    include_figures: bool = False,
+    figure_catalog: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compile DocumentSpec JSON into final Office file (.docx/.xlsx/.pptx) + deterministic audit."""
     def _log(msg: str) -> None:
@@ -961,13 +1117,40 @@ def compile_spec_to_outputs(
 
     norm_detail = normalize_detail_level(detail_level)
     warnings_list = [str(w) for w in (parse_warnings or []) if w]
+    eff_catalog = list(figure_catalog if figure_catalog is not None else _collect_figure_catalog(parsed_slots))
+
+    fmt = output_format.lower().strip()
+    if fmt not in ("docx", "xlsx", "pptx"):
+        fmt = "docx"
+
+    eff_include_figures = bool(include_figures and fmt == "docx")
+    figure_assets: Dict[str, Dict[str, Any]] = {}
+    figures_summary: Dict[str, Any] = {
+        "enabled": eff_include_figures,
+        "catalog_count": len(eff_catalog),
+        "inserted_count": 0,
+        "items": [],
+    }
+    if eff_include_figures and eff_catalog:
+        figure_assets, figures_summary = _prepare_docx_figure_assets(job_dir, spec, eff_catalog, _log)
+
     (job_dir / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
-    # Large raw audit sources live in a separate file so bridge_context.json stays small;
-    # both generation and Quick Refine read them back through load_audit_sources().
+    # Large raw audit sources & figure catalog live in separate files so bridge_context.json stays small;
+    # both generation and Quick Refine read them back.
     audit_file = save_audit_sources(job_dir, parsed_slots)
+    fig_catalog_file = ""
+    if eff_catalog:
+        (job_dir / FIGURE_CATALOG_FILENAME).write_text(
+            json.dumps(eff_catalog, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        fig_catalog_file = FIGURE_CATALOG_FILENAME
+
     ctx_save = {
         "routing": routing,
         "audit_sources_file": audit_file,
+        "figure_catalog_file": fig_catalog_file,
+        "include_figures": eff_include_figures,
         "preset": preset,
         "instructions": instructions,
         "output_format": output_format,
@@ -992,10 +1175,6 @@ def compile_spec_to_outputs(
     out_dir = Path(clean_out_dir) if clean_out_dir else DEFAULT_OUTPUTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fmt = output_format.lower().strip()
-    if fmt not in ("docx", "xlsx", "pptx"):
-        fmt = "docx"
-
     out_file, locked_fallback_note = _resolve_writable_output_path(out_dir, safe_stem, fmt)
     if locked_fallback_note:
         _log(f"⚠ {locked_fallback_note}")
@@ -1015,6 +1194,7 @@ def compile_spec_to_outputs(
             header_label=eff_header_label,
             run_word_com=True,
             export_pdf_preview=False,
+            figure_assets=figure_assets or None,
         )
         if com_info.get("word_com_error"):
             _log(f"⚠ MS Word 목차·필드 자동 갱신 실패: {com_info['word_com_error']}")
@@ -1057,6 +1237,7 @@ def compile_spec_to_outputs(
         "routing": routing,
         "word_com": com_info,
         "audit": audit,
+        "figures_summary": figures_summary,
     }
     (job_dir / "result.json").write_text(json.dumps(result_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     _log(f"초안 생성 및 검증 완료! (노란색 확인 필요: {audit['needs_check_count']}건, 원천 수치 일치 검증: {audit['verified_count']}건)")
@@ -1077,6 +1258,7 @@ async def run_generation_job(
     output_dir: str = "",
     output_filename: str = "",
     detail_level: str = "balanced",
+    include_figures: bool = True,
 ) -> None:
     def log_cb(msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -1089,6 +1271,7 @@ async def run_generation_job(
     try:
         job_state["status"] = "running"
         norm_detail = normalize_detail_level(detail_level)
+        eff_include_figures = bool(include_figures and (output_format or "docx").strip().lower() == "docx")
         log_cb(f"슬롯에 선택된 모든 문서의 본문·표·페이지 정밀 추출 시작... (작성 상세도: {DETAIL_LEVEL_LABELS[norm_detail]})")
 
         from app.parser import parse_document_full
@@ -1096,9 +1279,11 @@ async def run_generation_job(
         preset = DEFAULT_DOC_PROFILE
 
         parsed_slots: Dict[str, List[Dict[str, Any]]] = {}
+        next_fig_idx = 1
         for skey, flist in slot_files_meta.items():
             parsed_slots[skey] = []
             want_bp = skey in ("exemplar", "target_draft")
+            want_fig_scan = eff_include_figures and skey in ("source_data", "reference")
             # ②/③ keep the verbatim cap (never map-reduced); ①/④ get a much larger safety cap
             max_chars = EXEMPLAR_MAX_CHARS if want_bp else SOURCE_MAX_CHARS
             for fmeta in flist:
@@ -1106,13 +1291,27 @@ async def run_generation_job(
                     raise JobCancelled()
                 fpath = Path(fmeta["path"])
                 log_cb(f"문서 파싱 중: {fpath.name}")
-                parsed_doc = await asyncio.to_thread(parse_document_full, fpath, max_chars, want_bp)
+                parsed_doc = await asyncio.to_thread(
+                    parse_document_full,
+                    fpath,
+                    max_chars,
+                    want_bp,
+                    extract_figures=(want_fig_scan and fpath.suffix.lower() == ".pdf"),
+                    figure_id_prefix="IMG",
+                    figure_start_index=next_fig_idx,
+                )
+                fig_cat = parsed_doc.get("figure_catalog") or []
+                if fig_cat:
+                    next_fig_idx += len(fig_cat)
+                    scan_sec = (parsed_doc.get("figure_scan_meta") or {}).get("scan_seconds", 0.0)
+                    log_cb(f"원천 도해 스캔 완료: {fpath.name} (후보 {len(fig_cat)}건, {scan_sec:.1f}초)")
                 parsed_slots[skey].append(parsed_doc)
 
         parse_warnings = collect_parse_warnings(parsed_slots)
         for w in parse_warnings:
             log_cb(f"⚠ {w}")
 
+        figure_catalog = _collect_figure_catalog(parsed_slots)
         header_text, doc_entries, tail_text = build_prompt_components(
             routing=routing,
             parsed_slots=parsed_slots,
@@ -1122,6 +1321,7 @@ async def run_generation_job(
             author_override=author,
             output_format=output_format,
             detail_level=norm_detail,
+            include_figures=eff_include_figures,
         )
 
         settings = load_settings()
@@ -1193,6 +1393,8 @@ async def run_generation_job(
             norm_detail,
             parse_warnings,
             processing_note,
+            eff_include_figures,
+            figure_catalog,
         )
         job_state["status"] = "completed"
         job_state["result"] = res
@@ -1249,15 +1451,33 @@ async def run_quick_refine_job(
             or "balanced"
         )
         detail_label = DETAIL_LEVEL_LABELS[saved_detail_level]
+        saved_include_figures = bool(ctx_meta.get("include_figures", False))
+        saved_figure_catalog: List[Dict[str, Any]] = []
+        fig_cat_name = str(ctx_meta.get("figure_catalog_file") or "").strip()
+        if fig_cat_name:
+            fig_cat_path = job_dir / Path(fig_cat_name).name
+            if fig_cat_path.is_file():
+                try:
+                    loaded_cat = json.loads(fig_cat_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_cat, list):
+                        saved_figure_catalog = loaded_cat
+                except Exception:
+                    pass
         exec_meta: Optional[Dict[str, str]] = None
 
         # If free-text refine_instruction is provided
         if refine_instruction and refine_instruction.strip():
+            fig_preserve_note = (
+                "- 기존 DocumentSpec의 `figure` 블록과 `image_id`는 사용자가 삭제·변경을 요청하지 않는 한 유지하세요.\n"
+                if saved_include_figures and saved_figure_catalog
+                else ""
+            )
             refine_prompt = (
                 "아래는 기존에 생성된 DocumentSpec JSON입니다. 사용자의 추가 수정 요청만 정확히 반영하여 "
                 "수정된 전체 DocumentSpec JSON을 순수 JSON으로 출력하세요.\n"
                 f"- 기본 작성 상세도 유지: `{detail_label} ({saved_detail_level})` 수준의 서술 밀도를 유지하세요"
                 "(단, 사용자가 수정 요청에서 명시적으로 더 간결하게/더 자세하게 변경을 요구한 경우 사용자 요청을 우선합니다).\n"
+                f"{fig_preserve_note}"
                 "- 할루시네이션 절대 금지: 기존 DocumentSpec JSON에 없는 원천 수치·문서번호·세부 시험 절차를 임의로 창작하지 마세요. "
                 "기존 근거 범위 내에서 문구·구성을 다듬고, 새 원천 근거가 꼭 필요한 항목은 `[확인 필요: 원천 자료 확인]`으로 표기하세요.\n\n"
                 f"[사용자 수정 요청]:\n{refine_instruction.strip()}\n\n"
@@ -1316,6 +1536,8 @@ async def run_quick_refine_job(
             saved_detail_level,
             saved_warnings,
             saved_note,
+            saved_include_figures,
+            saved_figure_catalog,
         )
         job_state["status"] = "completed"
         job_state["result"] = res

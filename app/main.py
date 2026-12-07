@@ -177,6 +177,7 @@ class GenerateRequest(BaseModel):
     output_filename: str = ""
     preset_enabled: Optional[bool] = None
     preset_filename: Optional[str] = None
+    include_figures: bool = True
 
 
 class RefineRequest(BaseModel):
@@ -1084,6 +1085,7 @@ async def trigger_generation(job_id: str, req: GenerateRequest) -> Dict[str, Any
             output_dir=req.output_dir.strip() or str(settings.get("default_output_dir") or DEFAULT_OUTPUTS_DIR),
             output_filename=req.output_filename.strip(),
             detail_level=detail_level,
+            include_figures=bool(req.include_figures),
         )
     )
     return {"status": "started", "job_id": job_id}

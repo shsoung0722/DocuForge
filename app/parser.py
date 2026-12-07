@@ -419,6 +419,10 @@ def parse_document_full(
     file_path: Path,
     max_chars: int = 180000,
     include_blueprint: bool = False,
+    *,
+    extract_figures: bool = False,
+    figure_id_prefix: str = "IMG",
+    figure_start_index: int = 1,
 ) -> Dict[str, Any]:
     """Full text, table, and footnote extraction for AI context & deterministic number auditing."""
     ext = file_path.suffix.lower()
@@ -458,11 +462,35 @@ def parse_document_full(
 
             deduped_pages = _strip_repeated_pdf_headers_footers(compact_pages)
             low_set = set(low_text_pages)
+
+            fig_by_page: Dict[int, List[Dict[str, Any]]] = {}
+            anchor_formatter = None
+            if extract_figures:
+                try:
+                    from app.pdf_figures import format_figure_anchor, scan_pdf_figures
+
+                    scan_res = scan_pdf_figures(
+                        file_path,
+                        id_prefix=figure_id_prefix,
+                        start_index=figure_start_index,
+                    )
+                    result["figure_catalog"] = scan_res.get("figures") or []
+                    result["figure_scan_meta"] = {
+                        k: v for k, v in scan_res.items() if k not in ("figures", "by_page")
+                    }
+                    fig_by_page = scan_res.get("by_page") or {}
+                    anchor_formatter = format_figure_anchor
+                except Exception as exc:
+                    result["parse_warnings"].append(f"{file_path.name}: 도해 스캔 생략 ({exc})")
+
             prompt_chunks: List[str] = []
             for i, txt in enumerate(deduped_pages, start=1):
                 body = txt
                 if i in low_set and not body.strip():
                     body = "[이 페이지는 텍스트가 추출되지 않았습니다 — 스캔 이미지 페이지일 수 있음]"
+                if fig_by_page.get(i) and anchor_formatter is not None:
+                    anchors = "\n".join(anchor_formatter(fg) for fg in fig_by_page[i])
+                    body = f"{body}\n{anchors}" if body.strip() else anchors
                 prompt_chunks.append(f"--- [Page {i} / {n_pages}] ---\n{body}")
             full = "\n\n".join(prompt_chunks)
             result["low_text_pages"] = low_text_pages

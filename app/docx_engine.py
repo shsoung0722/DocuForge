@@ -26,6 +26,9 @@ R_URI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 REL_URI = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT_URI = "http://schemas.openxmlformats.org/package/2006/content-types"
 XML_URI = "http://www.w3.org/XML/1998/namespace"
+WP_URI = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+A_URI = "http://schemas.openxmlformats.org/drawingml/2006/main"
+PIC_URI = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 W = f"{{{W_URI}}}"
 
 _FN_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
@@ -34,6 +37,7 @@ _NUM_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relation
 _NUM_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"
 _STYLES_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
 _STYLES_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
+_IMG_RELS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
 
 
 def _w_el(tag: str, **attrs: str) -> etree._Element:
@@ -84,7 +88,7 @@ def normalize_scientific_tokens(text: str) -> str:
 
 @dataclass
 class BuildContext:
-    """Thread-safe per-build state with lazy sequential footnote & unique bookmark allocation."""
+    """Thread-safe per-build state with lazy sequential footnote, bookmark, & image allocation."""
     tokens: DesignTokens
     fn_enabled: bool = False
     fn_text_map: Dict[str, str] = field(default_factory=dict)  # logical_id -> text
@@ -92,11 +96,18 @@ class BuildContext:
     fn_used: Dict[str, Dict[str, str]] = field(default_factory=dict)  # physical_id -> {"bookmark", "display", "text"}
     fn_next_phys: int = 1
     bm_counter: int = 100
+    drawing_id_counter: int = 1000
+    image_rels_map: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # resolved src path -> (rId, media_name)
+    image_seq: int = 0
     allow_highlight: bool = True
 
     def next_bookmark_id(self) -> int:
         self.bm_counter += 1
         return self.bm_counter
+
+    def next_drawing_id(self) -> int:
+        self.drawing_id_counter += 1
+        return self.drawing_id_counter
 
     def alloc_footnote(self, logical_id: str) -> Optional[Tuple[str, bool, str, str]]:
         """Lazily assign sequential physical ID 1..N on first reference. Returns (phys_id, is_first, bm_name, display)."""
@@ -539,6 +550,192 @@ def _make_paragraph(
 
     if text:
         _add_rich_runs(ctx, p, text, default_bold=default_bold)
+    return p
+
+
+def _register_image_media(tmp_dir: Path, img_path: Path, ctx: BuildContext) -> Tuple[str, str]:
+    """
+    Copy `img_path` into `word/media/df_fig_NNN.{png|jpg}`, register an image relationship
+    in `word/_rels/document.xml.rels`, ensure Default extension in `[Content_Types].xml`,
+    and return `(rId, media_filename)`. Reuses existing entry if same file path is added again.
+    """
+    from lxml import etree
+
+    key = str(img_path.resolve())
+    if key in ctx.image_rels_map:
+        return ctx.image_rels_map[key]
+
+    ext = img_path.suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+        ext = ".png"
+    ct_ext = ext.lstrip(".")
+    ct_mime = {
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "bmp": "image/bmp",
+        "gif": "image/gif",
+    }.get(ct_ext, "image/png")
+
+    media_dir = tmp_dir / "word" / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    while True:
+        ctx.image_seq += 1
+        media_name = f"df_fig_{ctx.image_seq:03d}{ext}"
+        dest = media_dir / media_name
+        if not dest.exists():
+            break
+    shutil.copy2(img_path, dest)
+
+    # Register in word/_rels/document.xml.rels
+    rels_path = tmp_dir / "word" / "_rels" / "document.xml.rels"
+    if rels_path.exists():
+        r_tree = etree.parse(str(rels_path))
+        r_root = r_tree.getroot()
+    else:
+        rels_path.parent.mkdir(parents=True, exist_ok=True)
+        r_root = etree.Element(f"{{{REL_URI}}}Relationships")
+        r_tree = etree.ElementTree(r_root)
+
+    max_rid = 0
+    for el in r_root:
+        m = re.match(r"^rId(\d+)$", el.get("Id") or "")
+        if m:
+            max_rid = max(max_rid, int(m.group(1)))
+    new_rid = f"rId{max_rid + 1}"
+    rel_el = etree.Element(f"{{{REL_URI}}}Relationship")
+    rel_el.set("Id", new_rid)
+    rel_el.set("Type", _IMG_RELS_TYPE)
+    rel_el.set("Target", f"media/{media_name}")
+    r_root.append(rel_el)
+    r_tree.write(str(rels_path), encoding="utf-8", xml_declaration=True)
+
+    # Ensure <Default Extension="..." ContentType="..."/> in [Content_Types].xml
+    ct_path = tmp_dir / "[Content_Types].xml"
+    if ct_path.exists():
+        ct_tree = etree.parse(str(ct_path))
+        ct_root = ct_tree.getroot()
+        existing_exts = {
+            (el.get("Extension") or "").lower()
+            for el in ct_root.findall(f"{{{CT_URI}}}Default")
+        }
+        if ct_ext not in existing_exts:
+            d_el = etree.Element(f"{{{CT_URI}}}Default")
+            d_el.set("Extension", ct_ext)
+            d_el.set("ContentType", ct_mime)
+            ct_root.insert(0, d_el)
+            ct_tree.write(str(ct_path), encoding="utf-8", xml_declaration=True)
+
+    ctx.image_rels_map[key] = (new_rid, media_name)
+    return new_rid, media_name
+
+
+def _build_ooxml_figure_paragraph(
+    ctx: BuildContext,
+    r_id: str,
+    media_name: str,
+    width_px: int,
+    height_px: int,
+    alt_text: str = "",
+) -> etree._Element:
+    """
+    Build a centered OOXML DrawingML `<w:p>` containing `<w:drawing><wp:inline>...`
+    with `keepNext` so the figure never splits from its `[그림 N. 제목]` caption below,
+    zero direct run formatting (`<w:rPr>`), and aspect-ratio-safe EMU sizing.
+    """
+    from lxml import etree
+
+    w_px = max(1, int(width_px or 1))
+    h_px = max(1, int(height_px or 1))
+    max_w_emu = max(1_800_000, int(ctx.tokens.content_width_dxa * 635 * 0.92))
+    max_h_emu = int(14.5 * 360000)  # ~14.5 cm max height so image + caption fit cleanly on A4
+
+    if w_px >= 600:
+        cx = max_w_emu
+    else:
+        cx = min(max_w_emu, max(1_200_000, int(w_px * 914400 / 96)))
+    cy = max(400_000, int(round(cx * (h_px / w_px))))
+    if cy > max_h_emu:
+        cy = max_h_emu
+        cx = max(914_400, int(round(cy * (w_px / h_px))))
+
+    doc_pr_id = ctx.next_drawing_id()
+    cnv_pr_id = ctx.next_drawing_id()
+    safe_alt = (alt_text or media_name)[:160]
+
+    p = _w_el("p")
+    pPr = _w_el("pPr")
+    # Strict _CT_PPR_ORDER: pStyle -> keepNext -> spacing -> jc
+    pPr.append(_w_el("pStyle", val="DFBody1"))
+    pPr.append(_w_el("keepNext"))
+    pPr.append(_w_el("spacing", before="120", after="60"))
+    pPr.append(_w_el("jc", val="center"))
+    p.append(pPr)
+
+    r = _w_el("r")
+    drawing = _w_el("drawing")
+    inline = etree.Element(
+        f"{{{WP_URI}}}inline",
+        nsmap={"wp": WP_URI, "a": A_URI, "pic": PIC_URI, "r": R_URI},
+    )
+    inline.set("distT", "0")
+    inline.set("distB", "0")
+    inline.set("distL", "0")
+    inline.set("distR", "0")
+
+    extent = etree.SubElement(inline, f"{{{WP_URI}}}extent")
+    extent.set("cx", str(cx))
+    extent.set("cy", str(cy))
+
+    eff = etree.SubElement(inline, f"{{{WP_URI}}}effectExtent")
+    eff.set("l", "0")
+    eff.set("t", "0")
+    eff.set("r", "0")
+    eff.set("b", "0")
+
+    doc_pr = etree.SubElement(inline, f"{{{WP_URI}}}docPr")
+    doc_pr.set("id", str(doc_pr_id))
+    doc_pr.set("name", media_name)
+    if safe_alt:
+        doc_pr.set("descr", safe_alt)
+
+    c_nv_gf = etree.SubElement(inline, f"{{{WP_URI}}}cNvGraphicFramePr")
+    gf_locks = etree.SubElement(c_nv_gf, f"{{{A_URI}}}graphicFrameLocks")
+    gf_locks.set("noChangeAspect", "1")
+
+    graphic = etree.SubElement(inline, f"{{{A_URI}}}graphic")
+    graphic_data = etree.SubElement(graphic, f"{{{A_URI}}}graphicData")
+    graphic_data.set("uri", PIC_URI)
+
+    pic = etree.SubElement(graphic_data, f"{{{PIC_URI}}}pic")
+    nv_pic_pr = etree.SubElement(pic, f"{{{PIC_URI}}}nvPicPr")
+    c_nv_pr = etree.SubElement(nv_pic_pr, f"{{{PIC_URI}}}cNvPr")
+    c_nv_pr.set("id", str(cnv_pr_id))
+    c_nv_pr.set("name", media_name)
+    etree.SubElement(nv_pic_pr, f"{{{PIC_URI}}}cNvPicPr")
+
+    blip_fill = etree.SubElement(pic, f"{{{PIC_URI}}}blipFill")
+    blip = etree.SubElement(blip_fill, f"{{{A_URI}}}blip")
+    blip.set(f"{{{R_URI}}}embed", r_id)
+    stretch = etree.SubElement(blip_fill, f"{{{A_URI}}}stretch")
+    etree.SubElement(stretch, f"{{{A_URI}}}fillRect")
+
+    sp_pr = etree.SubElement(pic, f"{{{PIC_URI}}}spPr")
+    xfrm = etree.SubElement(sp_pr, f"{{{A_URI}}}xfrm")
+    off = etree.SubElement(xfrm, f"{{{A_URI}}}off")
+    off.set("x", "0")
+    off.set("y", "0")
+    ext_el = etree.SubElement(xfrm, f"{{{A_URI}}}ext")
+    ext_el.set("cx", str(cx))
+    ext_el.set("cy", str(cy))
+    prst_geom = etree.SubElement(sp_pr, f"{{{A_URI}}}prstGeom")
+    prst_geom.set("prst", "rect")
+    etree.SubElement(prst_geom, f"{{{A_URI}}}avLst")
+
+    drawing.append(inline)
+    r.append(drawing)
+    p.append(r)
     return p
 
 
@@ -994,6 +1191,7 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
     fig_idx = 0
     last_heading = ""
     tbl_remap: Dict[str, str] = {}
+    fig_remap: Dict[str, str] = {}
 
     def _clean_caption_title(raw: str, kind: str) -> Tuple[Optional[str], str]:
         s = raw.strip()
@@ -1048,16 +1246,22 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
         if should_number and btype in ("figure", "image"):
             fig_idx += 1
             out.append(blk)
-            # If next block is already a figure caption, normalize it; otherwise append below figure
+            # If next block is already a figure caption, normalize it; otherwise build from caption/title
             if i + 1 < len(blocks) and blocks[i + 1].get("type") == "caption":
-                _, ftitle = _clean_caption_title(str(blocks[i + 1].get("text", "")), "그림")
+                old_fnum, ftitle = _clean_caption_title(str(blocks[i + 1].get("text", "")), "그림")
+                if old_fnum and old_fnum != str(fig_idx):
+                    fig_remap[old_fnum] = str(fig_idx)
                 cap_blk = deepcopy(blocks[i + 1])
                 cap_blk["text"] = f"[그림 {fig_idx}. {ftitle}]"
+                cap_blk["is_figure_caption"] = True
                 out.append(cap_blk)
                 i += 2
             else:
-                ftitle = str(blk.get("title") or last_heading or f"그림 {fig_idx}").strip()
-                out.append({"type": "caption", "text": f"[그림 {fig_idx}. {ftitle}]"})
+                raw_cap = str(blk.get("caption") or blk.get("title") or last_heading or f"그림 {fig_idx}").strip()
+                old_fnum, ftitle = _clean_caption_title(raw_cap, "그림")
+                if old_fnum and old_fnum != str(fig_idx):
+                    fig_remap[old_fnum] = str(fig_idx)
+                out.append({"type": "caption", "text": f"[그림 {fig_idx}. {ftitle}]", "is_figure_caption": True})
                 i += 1
             continue
 
@@ -1073,6 +1277,16 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
         for blk in out:
             if blk.get("type") == "paragraph" and blk.get("text"):
                 blk["text"] = re.sub(r"\[표\s*(\d+)\]", _repl_tbl_ref, str(blk["text"]))
+
+    if fig_remap:
+        def _repl_fig_ref(m: re.Match) -> str:
+            old_n = m.group(1)
+            new_n = fig_remap.get(old_n, old_n)
+            return f"[그림 {new_n}]"
+
+        for blk in out:
+            if blk.get("type") == "paragraph" and blk.get("text"):
+                blk["text"] = re.sub(r"\[그림\s*(\d+)\]", _repl_fig_ref, str(blk["text"]))
 
     return out
 
@@ -1101,6 +1315,7 @@ def build_docx_from_spec(
     header_label: Optional[str] = None,
     run_word_com: bool = True,
     export_pdf_preview: bool = False,
+    figure_assets: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Assemble a Clean-Slate Style-First OOXML .docx inheriting page layout & headers/logos
@@ -1220,7 +1435,21 @@ def build_docx_from_spec(
                 body.append(_build_attachment_heading_node(ctx, blk.get("text", "")))
 
             elif btype == "caption":
-                body.append(_make_paragraph(ctx, "DFCaption", blk.get("text", ""), default_bold=bool(blk.get("bold", False))))
+                if blk.get("is_figure_caption"):
+                    cap_p = _w_el("p")
+                    cap_pPr = _w_el("pPr")
+                    # Strict _CT_PPR_ORDER: pStyle -> keepNext -> spacing -> jc
+                    cap_pPr.append(_w_el("pStyle", val="DFCaption"))
+                    cap_pPr.append(_w_el("keepNext", val="0"))
+                    cap_pPr.append(_w_el("spacing", before="40", after="140"))
+                    cap_pPr.append(_w_el("jc", val="center"))
+                    cap_p.append(cap_pPr)
+                    cap_txt = str(blk.get("text", ""))
+                    if cap_txt:
+                        _add_rich_runs(ctx, cap_p, cap_txt, default_bold=bool(blk.get("bold", False)))
+                    body.append(cap_p)
+                else:
+                    body.append(_make_paragraph(ctx, "DFCaption", blk.get("text", ""), default_bold=bool(blk.get("bold", False))))
 
             elif btype == "paragraph":
                 ilvl = int(blk.get("indent_level", 3) or 3)
@@ -1263,8 +1492,27 @@ def build_docx_from_spec(
                 )
 
             elif btype in ("figure", "image"):
-                fig_desc = str(blk.get("alt") or blk.get("title") or "그림 삽입 위치").strip()
-                body.append(_make_paragraph(ctx, "DFBody1", f"[그림 영역: {fig_desc}]", jc_val="center"))
+                fig_id = str(blk.get("image_id") or "").strip()
+                asset = (figure_assets or {}).get(fig_id) if fig_id else None
+                raw_path = (asset or {}).get("output_path") or blk.get("image_path") or ""
+                img_path = Path(str(raw_path)) if raw_path else None
+                if img_path is not None and img_path.is_file():
+                    w_px = int((asset or {}).get("width_px") or 0)
+                    h_px = int((asset or {}).get("height_px") or 0)
+                    if w_px <= 0 or h_px <= 0:
+                        try:
+                            from PIL import Image
+
+                            with Image.open(img_path) as im:
+                                w_px, h_px = im.size
+                        except Exception:
+                            w_px, h_px = 800, 500
+                    r_id, media_name = _register_image_media(tmp_dir, img_path, ctx)
+                    alt_desc = str(blk.get("alt") or blk.get("caption") or blk.get("title") or fig_id or "").strip()
+                    body.append(_build_ooxml_figure_paragraph(ctx, r_id, media_name, w_px, h_px, alt_desc))
+                else:
+                    fig_desc = str(blk.get("alt") or blk.get("caption") or blk.get("title") or "그림 삽입 위치").strip()
+                    body.append(_make_paragraph(ctx, "DFBody1", f"[그림 영역: {fig_desc}]", jc_val="center"))
 
             elif btype == "page_break":
                 pb_p = _w_el("p")

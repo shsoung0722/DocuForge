@@ -300,6 +300,22 @@
               <span class="seg-detail-title">자세하게</span>
             </button>
           </div>
+
+          <div class="toggle-row" id="includeFiguresRow" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <div class="block-head-title" style="flex-direction: column; align-items: flex-start; gap: 2px;">
+              <div class="block-head-title">
+                <label for="toggleIncludeFigures" class="toggle-copy" style="cursor:pointer;">
+                  <strong>원천 PDF 도해 자동 삽입</strong>
+                </label>
+                <button type="button" class="help-tip tip-right" aria-label="도해 자동 삽입 안내">?<span class="tip-bubble">원천 PDF(①·④)에서 설비 도면·공정 계통도·HMI 화면을 자동 추출해 Word(.docx) 본문 적재적소에 배치합니다.</span></button>
+              </div>
+              <small id="includeFiguresHint" style="font-size: 11.5px; color: var(--muted-foreground);">Word(.docx) 출력 시 원천 PDF의 주요 그림을 자동 선별·삽입합니다.</small>
+            </div>
+            <label class="switch" for="toggleIncludeFigures">
+              <input type="checkbox" id="toggleIncludeFigures" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
         </div>
 
         <hr class="card-divider" />
@@ -495,6 +511,15 @@
                 </table>
               </div>
             </details>
+            <details class="trace-details" id="figuresTraceDetails" style="display: none;">
+              <summary id="figuresTraceSummary">자동 삽입된 원천 도해 출처 목록 보기</summary>
+              <div class="table-scroll">
+                <table class="audit-table">
+                  <thead><tr><th>그림 번호</th><th>제목</th><th>원천 파일 및 페이지</th><th>추출 방식</th></tr></thead>
+                  <tbody id="figuresTraceBody"></tbody>
+                </table>
+              </div>
+            </details>
           </div>
         </div>
 
@@ -593,6 +618,6 @@
   </div>
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261206b"></script>
+  <script src="/static/app.js?v=20261207a"></script>
 </body>
 </html>

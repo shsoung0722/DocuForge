@@ -19,6 +19,7 @@ const state = {
   userTouchedFormat: false,
   selectedFormat: "docx",
   detailLevel: "balanced",
+  includeFigures: true,
   userTouchedFilename: false,
   model: "",
   apiModels: null,
@@ -460,7 +461,11 @@ async function startNewSession(silent = false) {
     state.userTouchedFilename = false;
     $("outputFilenameInput").value = "";
     selectDetailLevel("balanced");
+    state.includeFigures = true;
+    const figChk = $("toggleIncludeFigures");
+    if (figChk) figChk.checked = true;
     applySessionData(sess, true);
+    syncIncludeFiguresToggle();
     setGenerateRunning(false);
     goToStep(1);
     if (silent !== true) showToast("임시 작업 공간을 비우고 새 작업을 시작했습니다.", "success", 2200);
@@ -711,6 +716,24 @@ function selectFormat(fmt, userInitiated = true) {
   if (extBadge) {
     extBadge.textContent = `.${fmt}`;
     extBadge.className = `ext-pill fmt-${fmt}`;
+  }
+  syncIncludeFiguresToggle();
+}
+
+function syncIncludeFiguresToggle() {
+  const isDocx = getSelectedFormat() === "docx";
+  const chk = $("toggleIncludeFigures");
+  const hint = $("includeFiguresHint");
+  const row = $("includeFiguresRow");
+  if (chk) {
+    chk.disabled = !isDocx;
+    chk.checked = isDocx ? Boolean(state.includeFigures) : false;
+  }
+  if (row) row.style.opacity = isDocx ? "1" : "0.55";
+  if (hint) {
+    hint.textContent = isDocx
+      ? "Word(.docx) 출력 시 원천 PDF의 주요 그림을 자동 선별·삽입합니다."
+      : "현재 선택된 포맷(Excel/PowerPoint)에서는 도해 자동 삽입이 비활성화됩니다.";
   }
 }
 
@@ -977,6 +1000,7 @@ async function startGeneration() {
       output_filename: outFilename,
       preset_enabled: Boolean(state.presetEnabled),
       preset_filename: state.presetEnabled ? (state.selectedPreset || "") : "",
+      include_figures: getSelectedFormat() === "docx" && Boolean(state.includeFigures),
     });
     // Persist chosen model locally in state.settings cache
     state.settings.last_provider = "api";
@@ -1076,6 +1100,10 @@ function renderResultView(res) {
   if (res.detail_level_label) {
     subParts.push(`상세도: ${res.detail_level_label}`);
   }
+  const figSum = res.figures_summary || {};
+  if (figSum.inserted_count > 0) {
+    subParts.push(`도해 자동 삽입: ${figSum.inserted_count}건`);
+  }
   if (res.output_path) subParts.push(`저장 위치: ${res.output_path}`);
   if (res.locked_fallback_note) subParts.push(res.locked_fallback_note);
   $("outSubInfo").textContent = subParts.join(" · ");
@@ -1140,6 +1168,33 @@ function renderResultView(res) {
     const tr = document.createElement("tr");
     tr.innerHTML = `<td><strong>${escapeHtml(t.token)}</strong></td><td>${escapeHtml(t.section)} (${escapeHtml(t.location)})</td><td>${escapeHtml(t.matched_source)}</td>`;
     traceBody.appendChild(tr);
+  }
+
+  const figDetails = $("figuresTraceDetails");
+  const figSummaryEl = $("figuresTraceSummary");
+  const figBody = $("figuresTraceBody");
+  if (figDetails && figBody) {
+    const figItems = (res.figures_summary && res.figures_summary.items) || [];
+    figBody.innerHTML = "";
+    if (figItems.length > 0) {
+      figDetails.style.display = "block";
+      if (figSummaryEl) {
+        figSummaryEl.textContent = `자동 삽입된 원천 도해 출처 목록 보기 (${figItems.length}건)`;
+      }
+      for (const fi of figItems) {
+        const modeLabel = fi.mode === "embedded" ? "원본 무손실" : "영역 크롭";
+        const srcLoc = fi.page ? `${fi.source_filename} (p.${fi.page})` : (fi.source_filename || "");
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          `<td><strong>[그림 ${escapeHtml(String(fi.seq || ""))}]</strong> <span style="color:var(--muted-foreground);font-size:11px;">(${escapeHtml(fi.figure_id || "")})</span></td>` +
+          `<td>${escapeHtml(fi.caption || "")}</td>` +
+          `<td>${escapeHtml(srcLoc)}</td>` +
+          `<td>${escapeHtml(modeLabel)}</td>`;
+        figBody.appendChild(tr);
+      }
+    } else {
+      figDetails.style.display = "none";
+    }
   }
 }
 
@@ -1304,6 +1359,13 @@ function bindEvents() {
   document.querySelectorAll("[data-detail]").forEach((btn) => {
     btn.addEventListener("click", () => selectDetailLevel(btn.dataset.detail));
   });
+  const figToggle = $("toggleIncludeFigures");
+  if (figToggle) {
+    figToggle.addEventListener("change", () => {
+      state.includeFigures = Boolean(figToggle.checked);
+    });
+  }
+  syncIncludeFiguresToggle();
   $("btnPickOutputDir").addEventListener("click", pickOutputFolder);
   $("outputFilenameInput").addEventListener("input", () => {
     state.userTouchedFilename = true;

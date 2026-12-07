@@ -103,9 +103,9 @@ jobs:
           import fastapi, uvicorn, httpx
           from google import genai
           import openai
-          import docx, lxml.etree, pymupdf, openpyxl, pptx, extract_msg, bs4, markdownify
+          import docx, lxml.etree, pymupdf, PIL, openpyxl, pptx, extract_msg, bs4, markdownify
           import pythoncom, win32com.client
-          import app.main
+          import app.main, app.pdf_figures
           print('Smoke test passed! Python:', sys.executable)
           "
 

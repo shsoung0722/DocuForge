@@ -8,6 +8,9 @@ from typing import Dict, List, Set, Tuple
 from lxml import etree
 
 W_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R_URI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+A_URI = "http://schemas.openxmlformats.org/drawingml/2006/main"
+WP_URI = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 W = f"{{{W_URI}}}"
 
 # ECMA-376 canonical element orderings for common WordprocessingML complex types.
@@ -506,6 +509,60 @@ def validate_docx_ooxml(docx_path: Path) -> List[str]:
                     pn = (ov.get("PartName") or "").lstrip("/")
                     if pn and pn not in names:
                         errors.append(f"[Content_Types].xml: 존재하지 않는 Override PartName={pn!r}")
+
+        # 6c. Drawing / Image relationship, media size, Content_Types extension, & unique docPr/@id
+        rels_map: Dict[str, Tuple[str, str]] = {}
+        if rels_root is not None:
+            for rel in rels_root:
+                rid = rel.get("Id")
+                if rid:
+                    rels_map[rid] = (rel.get("Type") or "", rel.get("Target") or "")
+
+        default_exts: Set[str] = set()
+        override_parts: Set[str] = set()
+        if ct_root is not None:
+            for el in ct_root:
+                if not isinstance(el.tag, str):
+                    continue
+                if el.tag.endswith("}Default"):
+                    ext_val = (el.get("Extension") or "").strip().lower()
+                    if ext_val:
+                        default_exts.add(ext_val)
+                elif el.tag.endswith("}Override"):
+                    pn_val = (el.get("PartName") or "").lstrip("/").lower()
+                    if pn_val:
+                        override_parts.add(pn_val)
+
+        for blip in doc_root.findall(f".//{{{A_URI}}}blip"):
+            embed_rid = blip.get(f"{{{R_URI}}}embed")
+            if not embed_rid:
+                continue
+            if embed_rid not in rels_map:
+                errors.append(f"document.xml: <a:blip r:embed={embed_rid!r}> 관계 ID가 document.xml.rels에 없음")
+                continue
+            rel_type, rel_tgt = rels_map[embed_rid]
+            if not rel_type.endswith("/image"):
+                errors.append(f"document.xml.rels {embed_rid}: 이미지 관계 타입 아님 ({rel_type!r})")
+            norm_tgt = rel_tgt.lstrip("/") if rel_tgt.startswith("/") else posixpath.normpath(posixpath.join("word", rel_tgt))
+            if norm_tgt not in names:
+                errors.append(f"document.xml: 이미지 파일 누락 {norm_tgt!r} (rId={embed_rid!r})")
+                continue
+            if zf.getinfo(norm_tgt).file_size <= 0:
+                errors.append(f"document.xml: 0바이트 손상 이미지 파일 {norm_tgt!r}")
+            ext_lower = posixpath.splitext(norm_tgt)[1].lstrip(".").lower()
+            if ext_lower and ext_lower not in default_exts and norm_tgt.lower() not in override_parts:
+                errors.append(f"[Content_Types].xml: 이미지 확장자 .{ext_lower} Default/Override 미등록 ({norm_tgt})")
+
+        seen_doc_pr_ids: Set[str] = set()
+        for doc_pr in doc_root.findall(f".//{{{WP_URI}}}docPr"):
+            dp_id = (doc_pr.get("id") or "").strip()
+            if not dp_id or not dp_id.isdigit():
+                errors.append(f"document.xml: 유효하지 않은 <wp:docPr id={dp_id!r}>")
+                continue
+            if dp_id in seen_doc_pr_ids:
+                errors.append(f"document.xml: 중복 <wp:docPr id={dp_id!r}>")
+                break
+            seen_doc_pr_ids.add(dp_id)
 
         # 7. Bookmark pairing & uniqueness
         bm_starts: List[str] = []
