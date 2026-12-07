@@ -2,6 +2,9 @@ import os
 import socket
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 import threading
 import time
 import urllib.request
@@ -82,10 +85,9 @@ def _launch_app_window(url: str) -> None:
 
 
 def main() -> None:
-    log_dir = PROJECT_ROOT / "workspaces" / "_logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    sys.stdout = open(log_dir / "app_stdout.log", "a", encoding="utf-8", buffering=1)
-    sys.stderr = open(log_dir / "app_stderr.log", "a", encoding="utf-8", buffering=1)
+    _devnull = open(os.devnull, "w", encoding="utf-8")
+    sys.stdout = _devnull
+    sys.stderr = _devnull
 
     headless = bool(os.environ.get("DOCUFORGE_NO_BROWSER"))
     port, already_running = find_port()
@@ -106,10 +108,11 @@ def main() -> None:
     from app.main import _cleanup_temp_workspaces, app, set_uvicorn_server
 
     _cleanup_temp_workspaces()
-    legacy_webview_dir = PROJECT_ROOT / "workspaces" / "_webview"
-    if legacy_webview_dir.exists():
-        import shutil
-        shutil.rmtree(legacy_webview_dir, ignore_errors=True)
+    for stale_dir_name in ("_webview", "_logs"):
+        stale_dir = PROJECT_ROOT / "workspaces" / stale_dir_name
+        if stale_dir.exists():
+            import shutil
+            shutil.rmtree(stale_dir, ignore_errors=True)
 
     config = uvicorn.Config(
         app=app,

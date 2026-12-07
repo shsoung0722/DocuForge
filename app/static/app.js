@@ -487,9 +487,7 @@ function applySessionData(sess, resetOutput = false) {
 
   $("instructionsInput").value = sess.instructions || "";
   updateInstructionMeta();
-  if (sess.author) {
-    $("authorInput").value = sess.author;
-  }
+  $("authorInput").value = sess.author || "";
 
   renderSlotFiles();
   syncPresetAutoState();

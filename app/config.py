@@ -35,7 +35,6 @@ DEFAULT_DOC_PROFILE: Dict[str, Any] = {
 }
 
 WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
-TEMP_WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 PRESETS_DIR.mkdir(parents=True, exist_ok=True)
 

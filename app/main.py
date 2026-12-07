@@ -60,23 +60,28 @@ _LAST_PICK_DIR: str = ""
 
 def _cleanup_temp_workspaces(keep_job_id: Optional[str] = None) -> None:
     """
-    Delete temporary session folders inside `workspaces/_tmp/` only.
-    Never touches legacy `workspaces/job_*` folders or user output directories.
+    Delete temporary session folders inside `workspaces/_tmp/` so no run artifacts remain.
     Any still-running job in a folder being deleted is flagged `cancelled` first so its
     background Map-Reduce stops calling the API and never writes into a deleted folder.
     """
-    TEMP_WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
-    for d in list(TEMP_WORKSPACES_DIR.glob("job_*")):
-        if keep_job_id and d.name == keep_job_id:
-            continue
-        sess = SESSIONS.get(d.name)
-        if sess is not None:
-            sess["cancelled"] = True
-        try:
-            shutil.rmtree(d, ignore_errors=True)
-            SESSIONS.pop(d.name, None)
-        except Exception:
-            pass
+    if TEMP_WORKSPACES_DIR.exists():
+        for d in list(TEMP_WORKSPACES_DIR.glob("job_*")):
+            if keep_job_id and d.name == keep_job_id:
+                continue
+            sess = SESSIONS.get(d.name)
+            if sess is not None:
+                sess["cancelled"] = True
+            try:
+                shutil.rmtree(d, ignore_errors=True)
+                SESSIONS.pop(d.name, None)
+            except Exception:
+                pass
+        if keep_job_id is None:
+            try:
+                if not any(TEMP_WORKSPACES_DIR.iterdir()):
+                    TEMP_WORKSPACES_DIR.rmdir()
+            except Exception:
+                pass
 
 
 def _safe_dest_name(name: str, max_len: int = 100) -> str:
