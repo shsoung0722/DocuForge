@@ -384,20 +384,60 @@ def _collect_figure_catalog(parsed_slots: Dict[str, List[Dict[str, Any]]]) -> Li
     return out
 
 
+def _summarize_exemplar_figure_profile(
+    parsed_slots: Optional[Dict[str, List[Dict[str, Any]]]],
+) -> Tuple[Optional[str], Optional[int]]:
+    """
+    Inspect exemplar (②) or target_draft (③) parsed metadata to determine how many
+    body figures the model document contains. Returns `(slot_label, total_count)`.
+    """
+    if not parsed_slots:
+        return None, None
+    for skey, label in (("exemplar", "모범 선례 문서(②)"), ("target_draft", "개정 대상 원본(③)")):
+        docs = parsed_slots.get(skey) or []
+        if not docs:
+            continue
+        counts = [d.get("body_figure_count") for d in docs if isinstance(d, dict) and isinstance(d.get("body_figure_count"), int)]
+        if counts:
+            return label, sum(counts)
+    return None, None
+
+
 def _build_figure_prompt_guidance(
     figure_catalog: List[Dict[str, Any]],
     detail_level: str,
+    parsed_slots: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> str:
     """Build JSON placement rules and a lean Figure Catalog Index for Reduce-stage authoring."""
     from app.pdf_figures import format_figure_anchor
 
     lvl = normalize_detail_level(detail_level)
     if lvl == "concise":
-        count_guide = "문서 전체 8~12개 이내로 핵심 대표 도해만 엄선"
+        count_guide = "상한 최대 12개 (핵심 대표 도해가 필요할 때만 선별, 불필요하면 0개 또는 소수)"
     elif lvl == "detailed":
-        count_guide = "문서 전체 20~35개 범위에서 절차·화면·도면 설명에 유익한 도해를 충실히 배치"
+        count_guide = "상한 최대 35개 (절차·화면·도면 설명에 실제로 유익한 도해만 선별, 불필요하면 0개 또는 소수)"
     else:
-        count_guide = "문서 전체 15~25개 내외로 본문 이해에 꼭 필요한 설비 도면·HMI 화면을 균형 있게 배치"
+        count_guide = "상한 최대 25개 (본문 이해에 꼭 필요한 도해만 선별, 불필요하면 0개 또는 소수)"
+
+    model_label, model_fig_cnt = _summarize_exemplar_figure_profile(parsed_slots)
+    exemplar_fig_line = ""
+    if model_label is not None and model_fig_cnt is not None:
+        if model_fig_cnt == 0:
+            exemplar_fig_line = (
+                f"- [선례 도해 비중 참고]: 첨부된 {model_label}에는 본문 그림이 **0개**입니다. "
+                "사용자 지시사항(⑤)에서 도해 삽입을 별도로 요청하지 않았다면, 선례의 텍스트·표 중심 구성을 존중해 "
+                "**그림을 삽입하지 않거나(0개)** 본문 이해에 절대적으로 필요한 극소수만 제한적으로 고려하세요."
+            )
+        elif model_fig_cnt <= 5:
+            exemplar_fig_line = (
+                f"- [선례 도해 비중 참고]: 첨부된 {model_label}에는 본문 그림이 소수({model_fig_cnt}개)만 포함되어 있습니다. "
+                "선례의 도해 비중을 참고해 꼭 필요한 핵심 도해만 절제하여 배치하세요."
+            )
+        else:
+            exemplar_fig_line = (
+                f"- [선례 도해 비중 참고]: 첨부된 {model_label}에는 본문 그림이 {model_fig_cnt}개 포함되어 있습니다. "
+                "선례와 유사하게 설비·공정·화면 설명에 실질적으로 기여하는 도해를 배치하되, 불필요한 그림을 억지로 채우지 마세요."
+            )
 
     index_lines: List[str] = []
     total_chars = 0
@@ -409,18 +449,24 @@ def _build_figure_prompt_guidance(
         index_lines.append(line)
         total_chars += len(line) + 1
 
-    return "\n".join([
+    rules: List[str] = [
         "\n[원천 PDF 도해 자동 삽입 규칙 — Word(.docx) 전용]:",
-        "- 아래 카탈로그에 있는 원천 도해(`image_id`) 중 본문 설명(설비 개요·주요 구성품·공정 계통도·HMI 조작 화면·유지보수 절차 등)에 실제로 도움이 되는 항목을 선택해 `blocks`의 적절한 위치에 `figure` 블록으로 배치하세요.",
+        "- 도해 삽입은 **선택 사항(0개 허용)**입니다. 아래 상한선은 채워야 할 의무 할당량이 아니므로, 작성 중인 문서가 행정·정책 SOP, 기준서, 시험 결과보고서 등 텍스트·표 중심 문서이거나 그림 없이 본문·표만으로 충분히 명확하다면 **그림을 0개(생략)**로 두거나 꼭 필요한 소수만 배치하세요.",
+    ]
+    if exemplar_fig_line:
+        rules.append(exemplar_fig_line)
+    rules.extend([
+        "- 도해가 본문 설명(설비 개요·주요 구성품·공정 계통도·HMI 조작 화면·유지보수 절차 등)에 실제로 도움이 되는 경우에만 아래 카탈로그의 `image_id`를 선택해 `blocks`의 적절한 위치에 `figure` 블록으로 배치하세요.",
         '- 정확한 JSON 형식: `{"type": "figure", "image_id": "IMG-004", "caption": "Manipulator unit 외관 구성"}` (별도의 `caption` 블록을 뒤에 붙이지 마세요. 워드가 자동으로 `[그림 N. 제목]` 번호를 매겨 그림 바로 아래에 배치합니다.)',
         "- 반드시 아래 목록에 실제로 존재하는 정확한 `image_id`만 사용하세요(ID 창작 절대 금지, 동일 `image_id` 중복 배치 금지).",
         "- 표지 장식, 적합성 선언서(EU Declaration), 빈 명판, 단순 아이콘은 선택하지 마세요.",
-        f"- 권장 삽입 수량({DETAIL_LEVEL_LABELS[lvl]}): {count_guide}.",
+        f"- 삽입 수량 상한({DETAIL_LEVEL_LABELS[lvl]}): {count_guide}.",
         "- 본문 문단에서 해당 그림을 언급할 때는 `[그림 N]` 형식을 사용하세요.",
         "",
         "[사용 가능한 원천 도해 카탈로그]:",
         *index_lines,
     ])
+    return "\n".join(rules)
 
 
 def build_prompt_components(
@@ -526,7 +572,7 @@ def build_prompt_components(
     if include_figures and (output_format or "").strip().lower() == "docx":
         fig_catalog = _collect_figure_catalog(parsed_slots)
         if fig_catalog:
-            tail_parts.append(_build_figure_prompt_guidance(fig_catalog, norm_detail))
+            tail_parts.append(_build_figure_prompt_guidance(fig_catalog, norm_detail, parsed_slots=parsed_slots))
 
     return "\n".join(header_parts), doc_entries, "\n".join(tail_parts)
 

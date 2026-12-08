@@ -480,8 +480,24 @@ def parse_document_full(
                     }
                     fig_by_page = scan_res.get("by_page") or {}
                     anchor_formatter = format_figure_anchor
+                    result["body_figure_count"] = len(result["figure_catalog"])
                 except Exception as exc:
                     result["parse_warnings"].append(f"{file_path.name}: 도해 스캔 생략 ({exc})")
+
+            if "body_figure_count" not in result:
+                # Lightweight body-figure count for PDF exemplars/target drafts (excluding repeated header/footer logos)
+                try:
+                    xref_pages: Dict[int, set] = {}
+                    for idx_p, pg in enumerate(doc):
+                        for img_info in pg.get_images(full=False):
+                            xr = int(img_info[0])
+                            xref_pages.setdefault(xr, set()).add(idx_p)
+                    rep_thresh = max(3, int(n_pages * 0.25)) if n_pages >= 4 else 999
+                    result["body_figure_count"] = sum(
+                        len(pgs) for pgs in xref_pages.values() if len(pgs) < rep_thresh
+                    )
+                except Exception:
+                    result["body_figure_count"] = None
 
             prompt_chunks: List[str] = []
             for i, txt in enumerate(deduped_pages, start=1):
@@ -550,6 +566,11 @@ def parse_document_full(
 
             doc_xml = ET.fromstring(zf.read("word/document.xml"))
             body = doc_xml.find(f"./{W_NS}body")
+            # Count embedded body figures (drawings/legacy picts inside <w:body>, excluding header/footer logos)
+            body_fig_count = 0
+            if body is not None:
+                body_fig_count = len(body.findall(f".//{W_NS}drawing")) + len(body.findall(f".//{W_NS}pict"))
+            result["body_figure_count"] = body_fig_count
             style_tags = (
                 "1", "2", "3", "4",
                 "Heading1", "Heading2", "Heading3", "Heading4",

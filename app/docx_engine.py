@@ -625,6 +625,7 @@ def _emit_rich_segments(
     bold: bool = False,
     highlight: bool = False,
     vert_align: Optional[str] = None,
+    explicit_unbold: bool = False,
 ) -> None:
     for tok in _split_top_level_tokens(text):
         if not tok:
@@ -639,10 +640,26 @@ def _emit_rich_segments(
             _emit_rich_segments(ctx, p_el, tok[4:-2], bold=True, highlight=highlight, vert_align=vert_align)
             continue
         if tok.startswith("{{SUP:") and tok.endswith("}}"):
-            _emit_rich_segments(ctx, p_el, tok[6:-2], bold=bold, highlight=highlight, vert_align="superscript")
+            _emit_rich_segments(
+                ctx,
+                p_el,
+                tok[6:-2],
+                bold=bold,
+                highlight=highlight,
+                vert_align="superscript",
+                explicit_unbold=explicit_unbold,
+            )
             continue
         if tok.startswith("{{SUB:") and tok.endswith("}}"):
-            _emit_rich_segments(ctx, p_el, tok[6:-2], bold=bold, highlight=highlight, vert_align="subscript")
+            _emit_rich_segments(
+                ctx,
+                p_el,
+                tok[6:-2],
+                bold=bold,
+                highlight=highlight,
+                vert_align="subscript",
+                explicit_unbold=explicit_unbold,
+            )
             continue
         if tok.startswith("{{CHECK:") and tok.endswith("}}"):
             hl = bool(ctx.allow_highlight)
@@ -657,11 +674,15 @@ def _emit_rich_segments(
             continue
 
         r = _w_el("r")
-        if bold or highlight or vert_align:
+        need_unbold = explicit_unbold and not bold
+        if bold or need_unbold or highlight or vert_align:
             rPr = _w_el("rPr")
             if bold:
                 rPr.append(_w_el("b"))
                 rPr.append(_w_el("bCs"))
+            elif need_unbold:
+                rPr.append(_w_el("b", val="0"))
+                rPr.append(_w_el("bCs", val="0"))
             if highlight:
                 rPr.append(_w_el("highlight", val="yellow"))
             if vert_align:
@@ -680,14 +701,44 @@ def _add_rich_runs(
     p_el: etree._Element,
     raw_text: str,
     default_bold: bool = False,
+    explicit_unbold: bool = False,
 ) -> None:
     """
     Emit Style-First `<w:r>` runs with NO direct `rFonts`/`sz` overrides.
-    Plain text runs have zero `<w:rPr>` and inherit 100% from the paragraph style.
+    Plain text runs have zero `<w:rPr>` and inherit 100% from the paragraph style
+    (unless `explicit_unbold=True`, which overrides a bold paragraph style like Heading2).
     Supports nested inline markup (e.g. `{{B:10{{SUP:7}}}}`).
     """
     text = normalize_scientific_tokens(raw_text)
-    _emit_rich_segments(ctx, p_el, text, bold=default_bold)
+    _emit_rich_segments(ctx, p_el, text, bold=default_bold, explicit_unbold=explicit_unbold)
+
+
+_PROSE_KO_END_RE = re.compile(
+    r"(?:다|요|함|음)\.$|"
+    r"(?:한다|된다|따른다|있다|없다|않는다|이다|습니다|봅니다|집니다|바랍니다|하여야\s*함|할\s*것)$"
+)
+_PROSE_ABBREV_END_RE = re.compile(r"\b(?:e\.g|i\.e|etc|vs|Inc|Ltd|Corp|No|Fig|Eq|Dr|Mr|Ms)\.$", re.IGNORECASE)
+
+
+def _is_prose_heading2(raw_text: str) -> bool:
+    """
+    Detect whether a Heading2 text is a full prose clause (e.g. '13.1. ~보고한다.')
+    rather than a short subheading ('5.1. 설비 사용자', 'RALUT (...)').
+    """
+    s = (raw_text or "").strip()
+    if not s:
+        return False
+    s = re.sub(r"\{\{(?:B|SUP|SUB|CHECK):(.*?)\}\}", r"\1", s)
+    s = re.sub(r"\{\{FN:\d+\}\}|\[\^\d+\]|\*\*", "", s).strip()
+    if not s:
+        return False
+    if _PROSE_KO_END_RE.search(s):
+        return True
+    if len(s) >= 40 and ". " in s[:-1]:
+        return True
+    if len(s) >= 45 and s.endswith(".") and not _PROSE_ABBREV_END_RE.search(s) and len(s.split()) >= 6:
+        return True
+    return False
 
 
 def _make_paragraph(
@@ -698,15 +749,20 @@ def _make_paragraph(
     jc_val: Optional[str] = None,
     default_bold: bool = False,
     num_pr: Optional[Tuple[int, str]] = None,
+    keep_next_off: bool = False,
+    spacing_override: Optional[Tuple[str, str]] = None,
+    explicit_unbold: bool = False,
 ) -> etree._Element:
     """
     Build a Style-First `<w:p>` respecting ECMA-376 CT_PPr ordering:
-    pStyle -> pageBreakBefore -> numPr -> jc
+    pStyle -> keepNext -> pageBreakBefore -> numPr -> spacing -> jc -> rPr
     """
     p = _w_el("p")
     pPr = _w_el("pPr")
     if style_id:
         pPr.append(_w_el("pStyle", val=style_id))
+    if keep_next_off:
+        pPr.append(_w_el("keepNext", val="0"))
     if page_break_before:
         pPr.append(_w_el("pageBreakBefore"))
     if num_pr is not None:
@@ -715,13 +771,21 @@ def _make_paragraph(
         np_el.append(_w_el("ilvl", val=str(ilvl_val)))
         np_el.append(_w_el("numId", val=str(num_id_val)))
         pPr.append(np_el)
+    if spacing_override is not None:
+        sp_before, sp_after = spacing_override
+        pPr.append(_w_el("spacing", before=sp_before, after=sp_after))
     if jc_val:
         pPr.append(_w_el("jc", val=jc_val))
+    if explicit_unbold:
+        p_rPr = _w_el("rPr")
+        p_rPr.append(_w_el("b", val="0"))
+        p_rPr.append(_w_el("bCs", val="0"))
+        pPr.append(p_rPr)
     if len(pPr) > 0:
         p.append(pPr)
 
     if text:
-        _add_rich_runs(ctx, p, text, default_bold=default_bold)
+        _add_rich_runs(ctx, p, text, default_bold=default_bold, explicit_unbold=explicit_unbold)
     return p
 
 
@@ -1644,7 +1708,20 @@ def build_docx_from_spec(
                 active_heading_level = lvl
                 txt = strip_leading_heading_number(blk.get("text", ""), lvl)
                 h_style = {1: "Heading1", 2: "Heading2", 3: "Heading3", 4: "Heading4"}[lvl]
-                body.append(_make_paragraph(ctx, h_style, txt))
+                if lvl == 2 and _is_prose_heading2(txt):
+                    body.append(
+                        _make_paragraph(
+                            ctx,
+                            h_style,
+                            txt,
+                            jc_val="both",
+                            keep_next_off=True,
+                            spacing_override=("80", "60"),
+                            explicit_unbold=True,
+                        )
+                    )
+                else:
+                    body.append(_make_paragraph(ctx, h_style, txt))
 
             elif btype == "attachment_heading":
                 active_heading_level = 1

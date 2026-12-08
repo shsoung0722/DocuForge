@@ -377,6 +377,80 @@ class FigureDocxPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("[그림 1] 및 [표 1]" in t and "[그림 2] 및 [표 2]" in t for t in all_texts))
         self.assertTrue(any("상세 구성: [그림 1], [표 1] 참조" in t for t in all_texts))
 
+    def test_optional_figure_guidance_and_exemplar_body_figure_count(self) -> None:
+        # 1) Text-only exemplar docx -> body_figure_count == 0
+        text_only_docx = self.tmp / "text_only_exemplar.docx"
+        build_docx_from_spec(
+            {
+                "document_title": "행정 SOP 선례",
+                "output_filename": "text_only_exemplar",
+                "include_toc": False,
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "목적"},
+                    {"type": "paragraph", "indent_level": 1, "text": "본 문서는 텍스트와 표만으로 구성된다."},
+                ],
+            },
+            text_only_docx,
+            run_word_com=False,
+        )
+        parsed_zero = parse_document_full(text_only_docx)
+        self.assertEqual(parsed_zero.get("body_figure_count"), 0)
+
+        # 2) Exemplar docx with 1 embedded figure -> body_figure_count == 1
+        img1 = _make_image_file(self.tmp / "ex_fig.png", 640, 400)
+        fig_docx = self.tmp / "with_fig_exemplar.docx"
+        build_docx_from_spec(
+            {
+                "document_title": "도해 포함 선례",
+                "output_filename": "with_fig_exemplar",
+                "include_toc": False,
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "설비 개요"},
+                    {"type": "figure", "image_id": "IMG-1", "caption": "외관"},
+                ],
+            },
+            fig_docx,
+            run_word_com=False,
+            figure_assets={"IMG-1": {"output_path": str(img1), "width_px": 640, "height_px": 400}},
+        )
+        parsed_one = parse_document_full(fig_docx)
+        self.assertEqual(parsed_one.get("body_figure_count"), 1)
+
+        # 3) _build_figure_prompt_guidance allows 0 figures and reflects exemplar figure profile
+        sample_catalog = [
+            {
+                "figure_id": "IMG-001",
+                "source_filename": "vendor.pdf",
+                "page": 3,
+                "title": "System Overview",
+                "labels": ["A", "B"],
+            }
+        ]
+        guide_zero = orchestrator._build_figure_prompt_guidance(
+            sample_catalog,
+            "balanced",
+            parsed_slots={"exemplar": [parsed_zero]},
+        )
+        self.assertIn("0개 허용", guide_zero)
+        self.assertIn("상한 최대 25개", guide_zero)
+        self.assertIn("본문 그림이 **0개**입니다", guide_zero)
+
+        guide_few = orchestrator._build_figure_prompt_guidance(
+            sample_catalog,
+            "detailed",
+            parsed_slots={"exemplar": [parsed_one]},
+        )
+        self.assertIn("상한 최대 35개", guide_few)
+        self.assertIn("본문 그림이 소수(1개)만 포함되어 있습니다", guide_few)
+
+        guide_many = orchestrator._build_figure_prompt_guidance(
+            sample_catalog,
+            "concise",
+            parsed_slots={"exemplar": [{"body_figure_count": 18}]},
+        )
+        self.assertIn("상한 최대 12개", guide_many)
+        self.assertIn("본문 그림이 18개 포함되어 있습니다", guide_many)
+
 
 if __name__ == "__main__":
     unittest.main()

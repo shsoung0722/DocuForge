@@ -412,6 +412,89 @@ class TestStyleEngine(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_prose_heading2_clauses_unbolded_while_short_subheadings_stay_bold(self) -> None:
+        from app.docx_engine import _is_prose_heading2
+
+        self.assertFalse(_is_prose_heading2("설비 사용자"))
+        self.assertFalse(_is_prose_heading2("RALUT (Row by row Automatic Loading and Unloading Table)"))
+        self.assertTrue(
+            _is_prose_heading2(
+                "설비 운전 중 이상이 발생한 경우 즉시 공정관리자에게 보고한다."
+            )
+        )
+        self.assertTrue(
+            _is_prose_heading2(
+                "발생한 이상 사항은 **QMS** 이벤트 모듈에 등록하고 {{CHECK:[확인 필요: SOP 번호]}}에 따라 수행한다."
+            )
+        )
+
+        tmp = Path(tempfile.mkdtemp(prefix="df_prose_h2_"))
+        try:
+            out = tmp / "prose_h2.docx"
+            spec = {
+                "document_title": "Heading2 문장형 굵기 해제 검증",
+                "output_filename": "prose_h2",
+                "include_toc": False,
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "책임과 권한"},
+                    {"type": "heading", "level": 2, "text": "설비 사용자"},
+                    {"type": "heading", "level": 1, "text": "일탈 관리 [DEVIATION MANAGEMENT]"},
+                    {
+                        "type": "heading",
+                        "level": 2,
+                        "text": "설비 운전 중 이상이 발생한 경우 즉시 공정관리자에게 보고한다.",
+                    },
+                    {
+                        "type": "heading",
+                        "level": 2,
+                        "text": "발생한 이상 사항은 {{B:QMS}} 모듈에 등록하고 [확인 필요: 사내 일탈관리 SOP 문서번호]에 따라 수행한다.",
+                    },
+                ],
+            }
+            build_docx_from_spec(spec, out, run_word_com=False)
+
+            self.assertEqual(validate_docx_ooxml(out), [])
+            self.assertEqual(audit_body_direct_formatting(out), [])
+
+            with zipfile.ZipFile(out, "r") as zf:
+                doc_root = etree.fromstring(zf.read("word/document.xml"))
+            h2_paras = [
+                p
+                for p in doc_root.findall(f"./{W}body/{W}p")
+                if p.find(f"./{W}pPr/{W}pStyle") is not None
+                and p.find(f"./{W}pPr/{W}pStyle").get(f"{W}val") == "Heading2"
+            ]
+            self.assertEqual(len(h2_paras), 3)
+
+            # 1) Short subheading stays style-inherited bold (no b val="0" override)
+            short_p = h2_paras[0]
+            self.assertIsNone(short_p.find(f"./{W}pPr/{W}rPr/{W}b"))
+            self.assertIsNone(short_p.find(f"./{W}pPr/{W}keepNext"))
+
+            # 2) Prose Heading2 clause has paragraph-mark & normal-run b="0", keepNext="0", jc="both"
+            prose_p1 = h2_paras[1]
+            self.assertEqual(prose_p1.find(f"./{W}pPr/{W}keepNext").get(f"{W}val"), "0")
+            self.assertEqual(prose_p1.find(f"./{W}pPr/{W}jc").get(f"{W}val"), "both")
+            self.assertEqual(prose_p1.find(f"./{W}pPr/{W}rPr/{W}b").get(f"{W}val"), "0")
+            for r in prose_p1.findall(f"./{W}r"):
+                b_el = r.find(f"./{W}rPr/{W}b")
+                self.assertIsNotNone(b_el)
+                self.assertEqual(b_el.get(f"{W}val"), "0")
+
+            # 3) Prose Heading2 with **QMS** and [확인 필요: ...] keeps inline bold while unbolding surrounding prose
+            prose_p2 = h2_paras[2]
+            run_states = []
+            for r in prose_p2.findall(f"./{W}r"):
+                t = "".join(r.itertext())
+                b_el = r.find(f"./{W}rPr/{W}b")
+                b_val = None if b_el is None else b_el.get(f"{W}val", "1")
+                run_states.append((t, b_val))
+            self.assertTrue(any("QMS" in t and bv == "1" for t, bv in run_states))
+            self.assertTrue(any("확인 필요" in t and bv == "1" for t, bv in run_states))
+            self.assertTrue(any("발생한 이상 사항은" in t and bv == "0" for t, bv in run_states))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
