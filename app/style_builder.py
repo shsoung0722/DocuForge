@@ -713,37 +713,31 @@ def build_canonical_numbering_xml(tokens: DesignTokens) -> etree._Element:
         abs1.append(lvl)
     root.append(abs1)
 
-    # Abstract 2: Dot Bullet
-    abs2 = _w_el("abstractNum", abstractNumId="2")
-    abs2.append(_w_el("multiLevelType", val="singleLevel"))
-    lvl_dot = _w_el("lvl", ilvl="0")
-    lvl_dot.append(_w_el("start", val="1"))
-    lvl_dot.append(_w_el("numFmt", val="bullet"))
-    lvl_dot.append(_w_el("pStyle", val="DFBulletDot"))
-    lvl_dot.append(_w_el("suff", val="tab"))
-    lvl_dot.append(_w_el("lvlText", val="•"))
-    lvl_dot.append(_w_el("lvlJc", val="left"))
-    lp_dot = _w_el("pPr")
-    lp_dot.append(_w_el("ind", left="1120", hanging="280"))
-    lvl_dot.append(lp_dot)
-    abs2.append(lvl_dot)
-    root.append(abs2)
-
-    # Abstract 3: Dash Bullet
-    abs3 = _w_el("abstractNum", abstractNumId="3")
-    abs3.append(_w_el("multiLevelType", val="singleLevel"))
-    lvl_dash = _w_el("lvl", ilvl="0")
-    lvl_dash.append(_w_el("start", val="1"))
-    lvl_dash.append(_w_el("numFmt", val="bullet"))
-    lvl_dash.append(_w_el("pStyle", val="DFBulletDash"))
-    lvl_dash.append(_w_el("suff", val="tab"))
-    lvl_dash.append(_w_el("lvlText", val="-"))
-    lvl_dash.append(_w_el("lvlJc", val="left"))
-    lp_dash = _w_el("pPr")
-    lp_dash.append(_w_el("ind", left="1120", hanging="280"))
-    lvl_dash.append(lp_dash)
-    abs3.append(lvl_dash)
-    root.append(abs3)
+    # Abstract 2 & 3: Multi-level Dot (•) and Dash (-) Bullets aligned to Heading1~4 / DFBody1~4
+    # (360 / 840 / 1500 / 2340 dxa bullet symbol start; +280 dxa hanging text start)
+    bullet_levels: Tuple[Tuple[str, str, str], ...] = (
+        ("0", "640", "280"),
+        ("1", "1120", "280"),
+        ("2", "1780", "280"),
+        ("3", "2620", "280"),
+    )
+    for abs_id, glyph, p_style in (("2", "•", "DFBulletDot"), ("3", "-", "DFBulletDash")):
+        abs_b = _w_el("abstractNum", abstractNumId=abs_id)
+        abs_b.append(_w_el("multiLevelType", val="multilevel"))
+        for ilvl, ind_l, hang in bullet_levels:
+            lvl_b = _w_el("lvl", ilvl=ilvl)
+            lvl_b.append(_w_el("start", val="1"))
+            lvl_b.append(_w_el("numFmt", val="bullet"))
+            if ilvl == "0":
+                lvl_b.append(_w_el("pStyle", val=p_style))
+            lvl_b.append(_w_el("suff", val="tab"))
+            lvl_b.append(_w_el("lvlText", val=glyph))
+            lvl_b.append(_w_el("lvlJc", val="left"))
+            lp_b = _w_el("pPr")
+            lp_b.append(_w_el("ind", left=ind_l, hanging=hang))
+            lvl_b.append(lp_b)
+            abs_b.append(lvl_b)
+        root.append(abs_b)
 
     for nid in ("1", "2", "3"):
         n_el = _w_el("num", numId=nid)

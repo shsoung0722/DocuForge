@@ -51,6 +51,13 @@ SECTION_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MULTI_DECIMAL_HEADING_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{1,2}){0,3}\s+[A-Za-z가-힣\[(\"]")
+_SINGLE_NUM_HEADING_RE = re.compile(r"^\d{1,2}\.\s+[A-Z가-힣]")
+_OPEN_SCREEN_RE = re.compile(r"^Open\s+screen\s+\d+\b", re.IGNORECASE)
+_SCREEN_TITLE_RE = re.compile(r"-\s*Screen\s+\d{4,6}\s*$", re.IGNORECASE)
+_BELOW_LEGEND_ITEM_RE = re.compile(r"^(?:\d{1,2}|[A-Z])\s+[A-Za-z가-힣(\[]")
+ADMONITION_RE = re.compile(r"^(?:DANGER|WARNING|CAUTION|NOTICE|NOTE|위험|경고|주의)\s*!?$", re.IGNORECASE)
+
 MEASUREMENT_PREFIX_RE = re.compile(
     r"^\d+(?:[.,]\d+)?\s*(?:m[²³23]?/h|mm|cm|m\b|Pa|hPa|kPa|bar|mbar|kg|g\b|mg|ml|mL|L\b|%|°C|sec|min|hr|Hz|kW|V\b|ppm)\b",
     re.IGNORECASE,
@@ -58,6 +65,7 @@ MEASUREMENT_PREFIX_RE = re.compile(
 
 LEGEND_TABLE_HEADER_RE = re.compile(
     r"^(?:Pos\.?(?:\s+Designation)?|Function\s*key(?:\s+Function)?|Item\s+Description|"
+    r"Control\s+field\s+Function|Signal\s+Operating\s+state|"
     r"Operator\s+switching\s+functions|번호\s+명칭|항목\s+설명)\b",
     re.IGNORECASE,
 )
@@ -110,22 +118,176 @@ def _is_legend_header(text: str) -> bool:
     return bool(LEGEND_TABLE_HEADER_RE.match(_clean_text(text)))
 
 
-def _is_section_heading(text: str) -> bool:
+def _is_admonition_label(text: str) -> bool:
+    return bool(ADMONITION_RE.match(_clean_text(text)))
+
+
+def _is_prose_sentence(text: str) -> bool:
+    t = _clean_text(text)
+    if not t:
+        return False
+    if len(t) > 48:
+        return True
+    if t.startswith(("▪", "•", "●", "■")):
+        return True
+    if len(t.split()) >= 3 and t.endswith((".", ":")):
+        return True
+    return False
+
+
+def _is_section_heading(
+    text: str,
+    *,
+    is_bold: bool = False,
+    max_size: float = 0.0,
+    x0: float = 0.0,
+    has_left_badge: bool = False,
+) -> bool:
     t = _clean_text(text)
     if not t or len(t) > 110:
         return False
-    if MEASUREMENT_PREFIX_RE.match(t):
+    if MEASUREMENT_PREFIX_RE.match(t) or _is_valid_caption_line(t) or _is_legend_header(t) or _is_admonition_label(t):
         return False
-    return bool(SECTION_HEADING_RE.match(t))
+    if _MULTI_DECIMAL_HEADING_RE.match(t):
+        return not (len(t) > 65 and t.endswith("."))
+    if _OPEN_SCREEN_RE.match(t):
+        return True
+    if _SINGLE_NUM_HEADING_RE.match(t):
+        if t.endswith((".", ",", ";", ":")):
+            return False
+        return bool(is_bold or max_size >= 11.5 or len(t.split()) <= 7)
+    if has_left_badge:
+        return len(t) <= 100 and not t.endswith(".")
+    if _SCREEN_TITLE_RE.search(t) and len(t) <= 100:
+        return True
+    if is_bold and max_size >= 11.5 and x0 <= 145.0 and 3 <= len(t) <= 95 and not t.endswith("."):
+        return True
+    return False
 
 
-def _is_callout_candidate_text(text: str) -> bool:
+def _is_callout_candidate_text(
+    text: str,
+    *,
+    is_bold: bool = False,
+    max_size: float = 0.0,
+    x0: float = 0.0,
+    has_left_badge: bool = False,
+) -> bool:
     t = _clean_text(text)
     if not t or len(t) > 45:
         return False
-    if _is_valid_caption_line(t) or _is_legend_header(t) or _is_section_heading(t):
+    if _is_admonition_label(t) or _is_prose_sentence(t):
+        return False
+    if _is_valid_caption_line(t) or _is_legend_header(t):
+        return False
+    if _is_section_heading(t, is_bold=is_bold, max_size=max_size, x0=x0, has_left_badge=has_left_badge):
         return False
     return True
+
+
+def _is_below_legend_item(text: str, br: pymupdf.Rect, base_rect: pymupdf.Rect) -> bool:
+    """Detect numbered/lettered callout legend lines below a diagram (e.g. '1 Touch screen', '1 Status bar (header)')."""
+    t = _clean_text(text)
+    if len(t) < 4:
+        return False
+    if br.y0 < base_rect.y1 - 2.0:
+        return False
+    if br.x0 > base_rect.x0 + 36.0:
+        return False
+    return bool(_BELOW_LEGEND_ITEM_RE.match(t))
+
+
+def _extract_page_text_blocks(
+    page: pymupdf.Page,
+    header_cut: float,
+    footer_cut: float,
+    raw_image_infos: Iterable[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Tuple[pymupdf.Rect, str]], List[pymupdf.Rect]]:
+    """
+    Parse page text blocks with tight non-whitespace span bboxes, bold/font-size metadata,
+    and detection of small left-margin bitmap section-number badges (e.g. Optima's '5.2.15' images).
+    """
+    left_num_badges: List[pymupdf.Rect] = []
+    for inf in raw_image_infos or []:
+        r = pymupdf.Rect(inf["bbox"])
+        if (
+            r.y1 > header_cut
+            and r.y0 < footer_cut
+            and r.x0 < 120.0
+            and r.x1 <= 130.0
+            and r.width < MIN_PT_WIDTH
+            and r.height <= 26.0
+        ):
+            left_num_badges.append(r)
+
+    tdict = page.get_text("dict")
+    rich_blocks: List[Dict[str, Any]] = []
+    caption_lines: List[Tuple[pymupdf.Rect, str]] = []
+
+    for blk in tdict.get("blocks") or []:
+        if blk.get("type") != 0:
+            continue
+        lines_txt: List[str] = []
+        non_ws_rects: List[pymupdf.Rect] = []
+        all_bold = True
+        saw_span = False
+        max_size = 0.0
+
+        for ln in blk.get("lines") or []:
+            spans = ln.get("spans") or []
+            lt = _clean_text("".join(str(sp.get("text") or "") for sp in spans))
+            line_non_ws_rects: List[pymupdf.Rect] = []
+            for sp in spans:
+                st = str(sp.get("text") or "").strip()
+                if not st:
+                    continue
+                saw_span = True
+                sp_r = pymupdf.Rect(sp["bbox"])
+                non_ws_rects.append(sp_r)
+                line_non_ws_rects.append(sp_r)
+                sz = float(sp.get("size") or 0.0)
+                if sz > max_size:
+                    max_size = sz
+                font_low = str(sp.get("font") or "").lower()
+                flags = int(sp.get("flags") or 0)
+                if "bold" not in font_low and (flags & 16) == 0:
+                    all_bold = False
+            if lt:
+                lines_txt.append(lt)
+                if _is_valid_caption_line(lt):
+                    lr = _union_rects(line_non_ws_rects) if line_non_ws_rects else pymupdf.Rect(ln["bbox"])
+                    if lr.y1 > header_cut and lr.y0 < footer_cut:
+                        caption_lines.append((lr, lt))
+
+        full_blk_txt = " ".join(lines_txt).strip()
+        if not full_blk_txt:
+            continue
+
+        tight_br = _union_rects(non_ws_rects) if non_ws_rects else pymupdf.Rect(blk["bbox"])
+        if tight_br.y1 <= header_cut or tight_br.y0 >= footer_cut:
+            continue
+
+        is_bold = bool(saw_span and all_bold)
+        has_left_badge = any(
+            b_rect.x1 <= tight_br.x0 + 4.0
+            and (tight_br.x0 - b_rect.x1) <= 60.0
+            and (
+                abs(b_rect.y0 - tight_br.y0) <= 6.0
+                or (min(b_rect.y1, tight_br.y1) - max(b_rect.y0, tight_br.y0)) >= 4.0
+            )
+            for b_rect in left_num_badges
+        )
+
+        rich_blocks.append({
+            "rect": tight_br,
+            "text": full_blk_txt,
+            "lines": lines_txt,
+            "is_bold": is_bold,
+            "max_size": max_size,
+            "has_left_badge": has_left_badge,
+        })
+
+    return rich_blocks, caption_lines, left_num_badges
 
 
 def _rect_tuple(r: pymupdf.Rect) -> List[float]:
@@ -355,35 +517,35 @@ def scan_pdf_figures(
             if p_idx in toc_pages:
                 continue
 
-            # Parse text blocks once per page
-            tdict = page.get_text("dict")
-            text_blocks: List[Tuple[pymupdf.Rect, str, List[str]]] = []
-            caption_lines: List[Tuple[pymupdf.Rect, str]] = []
-
-            for blk in tdict.get("blocks") or []:
-                if blk.get("type") != 0:
-                    continue
-                br = pymupdf.Rect(blk["bbox"])
-                if br.y1 <= header_cut or br.y0 >= footer_cut:
-                    continue
-                lines_txt: List[str] = []
-                for ln in blk.get("lines") or []:
-                    lt = _clean_text("".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])))
-                    if lt:
-                        lines_txt.append(lt)
-                        if _is_valid_caption_line(lt):
-                            lr = pymupdf.Rect(ln["bbox"])
-                            caption_lines.append((lr, lt))
-                full_blk_txt = " ".join(lines_txt).strip()
-                if full_blk_txt:
-                    text_blocks.append((br, full_blk_txt, lines_txt))
-                    # Update running heading tracker
-                    for lt in lines_txt:
-                        if _is_section_heading(lt) and not _is_valid_caption_line(lt) and len(lt) <= 100:
-                            last_section_heading = lt
-
             # Gather image info with xrefs when needed
             raw_infos_no_xref = page_infos_cache[p_idx]
+
+            # Parse rich text blocks once per page (with bold/size/left-badge heading detection)
+            text_blocks, caption_lines, _ = _extract_page_text_blocks(
+                page, header_cut, footer_cut, raw_infos_no_xref
+            )
+            for tb in text_blocks:
+                blk_txt = tb["text"]
+                br = tb["rect"]
+                if _is_section_heading(
+                    blk_txt,
+                    is_bold=tb["is_bold"],
+                    max_size=tb["max_size"],
+                    x0=float(br.x0),
+                    has_left_badge=tb["has_left_badge"],
+                ) and len(blk_txt) <= 100:
+                    last_section_heading = blk_txt
+                else:
+                    for lt in tb["lines"]:
+                        if _is_section_heading(
+                            lt,
+                            is_bold=tb["is_bold"],
+                            max_size=tb["max_size"],
+                            x0=float(br.x0),
+                            has_left_badge=tb["has_left_badge"],
+                        ) and len(lt) <= 100:
+                            last_section_heading = lt
+
             non_rep_raw = [
                 inf for inf in raw_infos_no_xref
                 if inf.get("digest") not in repeated_digests
@@ -532,13 +694,31 @@ def scan_pdf_figures(
                 above_headings: List[str] = []
                 above_lines_for_title: List[str] = []
                 context_parts: List[str] = []
-                for br, blk_txt, lines_txt in text_blocks:
+                for tb in text_blocks:
+                    br = tb["rect"]
+                    blk_txt = tb["text"]
+                    lines_txt = tb["lines"]
                     if br.y1 <= gr.y0 + 6.0:
-                        for lt in lines_txt:
-                            if _is_section_heading(lt) and not _is_valid_caption_line(lt) and len(lt) <= 110:
-                                above_headings.append(lt)
-                            elif not _is_valid_caption_line(lt) and not _is_legend_header(lt) and len(lt) >= 4:
-                                above_lines_for_title.append(lt)
+                        if _is_section_heading(
+                            blk_txt,
+                            is_bold=tb["is_bold"],
+                            max_size=tb["max_size"],
+                            x0=float(br.x0),
+                            has_left_badge=tb["has_left_badge"],
+                        ):
+                            above_headings.append(blk_txt)
+                        else:
+                            for lt in lines_txt:
+                                if _is_section_heading(
+                                    lt,
+                                    is_bold=tb["is_bold"],
+                                    max_size=tb["max_size"],
+                                    x0=float(br.x0),
+                                    has_left_badge=tb["has_left_badge"],
+                                ):
+                                    above_headings.append(lt)
+                                elif not _is_valid_caption_line(lt) and not _is_legend_header(lt) and len(lt) >= 4:
+                                    above_lines_for_title.append(lt)
                     # Surrounding text (within 220pt vertically, excluding callouts)
                     if (gr.y0 - 180.0 <= br.y1 and br.y0 <= gr.y1 + 120.0) and not br.intersects(gr):
                         if not _is_valid_caption_line(blk_txt) and len(blk_txt) > 15:
@@ -580,14 +760,30 @@ def scan_pdf_figures(
                                 extending_drws += 1
 
                 # Collect callout labels inside or within 24pt of drawing_zone
-                tight_rect = gr + (-10.0, -10.0, 10.0, 10.0)
+                # For unannotated single rasters (no extending drawings), only interior overlay text counts
+                # toward tight_callout_count so adjacent headings/prose never downgrade pure screenshots.
+                tight_rect = (
+                    gr + (-1.0, -1.0, 1.0, 1.0)
+                    if (extending_drws == 0 and non_frame_drws <= 3)
+                    else gr + (-10.0, -10.0, 10.0, 10.0)
+                )
                 callout_rect = drawing_zone + (-24.0, -20.0, 24.0, 20.0)
                 callout_labels: List[str] = []
                 tight_callout_count = 0
-                for br, blk_txt, lines_txt in text_blocks:
+                for tb in text_blocks:
+                    br = tb["rect"]
+                    blk_txt = tb["text"]
                     if cap_r is not None and (br.intersects(cap_r) or br.y0 >= cap_r.y0 - 2.0):
                         continue
-                    if not _is_callout_candidate_text(blk_txt):
+                    if _is_below_legend_item(blk_txt, br, gr):
+                        continue
+                    if not _is_callout_candidate_text(
+                        blk_txt,
+                        is_bold=tb["is_bold"],
+                        max_size=tb["max_size"],
+                        x0=float(br.x0),
+                        has_left_badge=tb["has_left_badge"],
+                    ):
                         continue
                     if br.intersects(callout_rect):
                         if blk_txt not in callout_labels:
@@ -817,33 +1013,42 @@ def _compute_crop_rect(
             continue
         ext_table_rects.append(tr)
 
-    # Parse text blocks for hard fences & callout preservation
-    tdict = page.get_text("dict")
-    text_blocks: List[Tuple[pymupdf.Rect, str, List[str]]] = []
-    for blk in tdict.get("blocks") or []:
-        if blk.get("type") != 0:
-            continue
-        br = pymupdf.Rect(blk["bbox"])
-        if br.y1 <= header_cut or br.y0 >= footer_cut:
-            continue
-        lines_txt = []
-        for ln in blk.get("lines") or []:
-            lt = _clean_text("".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])))
-            if lt:
-                lines_txt.append(lt)
-        full_t = " ".join(lines_txt).strip()
-        if full_t:
-            text_blocks.append((br, full_t, lines_txt))
+    # Parse rich text blocks & left-margin bitmap section-number badges
+    page_img_infos = page.get_image_info(hashes=False, xrefs=False)
+    text_blocks, _, left_num_badges = _extract_page_text_blocks(
+        page, header_cut, footer_cut, page_img_infos
+    )
 
     # Build top_fence & bottom_fence
     top_fence = header_cut + 2.0
     bottom_fence = footer_cut - 2.0
 
+    # Left-margin bitmap section-number badges (e.g. '5.2.15') above base_rect always act as hard top fences
+    for b_rect in left_num_badges:
+        if b_rect.y1 <= base_rect.y0 + 4.0:
+            top_fence = max(top_fence, b_rect.y1 + 2.0)
+
+    # pymupdf4llm layout section/header/footer boxes act as hard fences
+    if layout_boxes:
+        for lbox in layout_boxes:
+            bcls = str(lbox.get("boxclass") or "").lower()
+            if bcls not in ("section-header", "page-header", "page-footer"):
+                continue
+            lr = pymupdf.Rect(lbox["x0"], lbox["y0"], lbox["x1"], lbox["y1"])
+            if lr.intersects(base_rect):
+                continue
+            if bcls in ("section-header", "page-header") and lr.y1 <= base_rect.y0 + 4.0:
+                top_fence = max(top_fence, lr.y1 + 2.0)
+            elif bcls in ("section-header", "page-footer") and lr.y0 >= base_rect.y1 - 4.0:
+                bottom_fence = min(bottom_fence, lr.y0 - 2.0)
+
     # Other figures on same page act as fences
+    other_fig_rects: List[pymupdf.Rect] = []
     for other in same_page_figs:
         if other["figure_id"] == fig["figure_id"]:
             continue
         orr = pymupdf.Rect(other["bbox"])
+        other_fig_rects.append(orr)
         # Only fence vertically when horizontally overlapping or vertically clearly distinct
         h_ov = min(orr.x1, base_rect.x1) - max(orr.x0, base_rect.x0)
         if h_ov > -30.0 or orr.y1 <= base_rect.y0 - 20.0 or orr.y0 >= base_rect.y1 + 20.0:
@@ -863,42 +1068,85 @@ def _compute_crop_rect(
             bottom_fence = min(bottom_fence, tr.y0 - 2.0)
 
     raw_drawings = page.get_drawings()
-    # Collect horizontal table-separator lines below base_rect so cells below never leak into crop
+    # Collect horizontal table-separator lines below base_rect & detect genuine upward leader lines
     below_h_rules_y: List[float] = []
+    has_above_leader = False
     for dr in raw_drawings:
         r0 = pymupdf.Rect(dr["rect"])
         if r0.width >= 140.0 and r0.height <= 2.0 and r0.y0 >= base_rect.y1 - 2.0 and r0.y0 <= footer_cut:
             h_ov = min(r0.x1, base_rect.x1 + 60.0) - max(r0.x0, base_rect.x0 - 60.0)
             if h_ov > 40.0:
                 below_h_rules_y.append(float(r0.y0))
+        if (
+            not _is_frame_or_rule_drawing(r0, page_w, page_h, base_rect, dr=dr)
+            and r0.y1 > header_cut
+            and r0.y0 < base_rect.y0 - 6.0
+            and r0.intersects(base_rect + (-14.0, -14.0, 14.0, 14.0))
+        ):
+            has_above_leader = True
 
-    # Text block fences (headings, prose, captions, legend table headers, post-rule table rows)
-    for br, full_t, lines_txt in text_blocks:
+    if not has_above_leader:
+        for inf in page_img_infos:
+            ir = pymupdf.Rect(inf["bbox"])
+            if (
+                ir.y1 > header_cut
+                and ir.y0 < base_rect.y0 - 6.0
+                and ir.width < page_w * 0.80
+                and not any(ir == b_r for b_r in left_num_badges)
+                and ir.intersects(base_rect + (-6.0, -6.0, 6.0, 6.0))
+            ):
+                has_above_leader = True
+                break
+
+    # Text block fences (headings, prose, captions, admonitions, legend headers, below-legend items)
+    is_multi_member = int(fig.get("member_count") or 1) >= 2
+    for tb in text_blocks:
+        br = tb["rect"]
+        full_t = tb["text"]
+        lines_txt = tb["lines"]
         if br.intersects(base_rect):
             continue
         is_cap = any(_is_valid_caption_line(lt) for lt in lines_txt)
         is_leg = any(_is_legend_header(lt) for lt in lines_txt)
-        is_sec = any(_is_section_heading(lt) for lt in lines_txt)
-        is_prose = len(full_t) > 48 and not _is_callout_candidate_text(full_t)
+        is_sec = _is_section_heading(
+            full_t,
+            is_bold=tb["is_bold"],
+            max_size=tb["max_size"],
+            x0=float(br.x0),
+            has_left_badge=tb["has_left_badge"],
+        ) or any(
+            _is_section_heading(
+                lt,
+                is_bold=tb["is_bold"],
+                max_size=tb["max_size"],
+                x0=float(br.x0),
+                has_left_badge=tb["has_left_badge"],
+            )
+            for lt in lines_txt
+        )
+        is_adm = _is_admonition_label(full_t)
+        is_prose = _is_prose_sentence(full_t)
         is_below_rule = (
             br.y0 >= base_rect.y1 + 2.0
             and any(base_rect.y1 - 2.0 <= ry <= br.y0 + 1.0 for ry in below_h_rules_y)
         )
-        is_short_above_label = (
-            len(full_t) <= 35
-            and not is_cap
-            and not is_leg
-            and not is_sec
-            and br.y1 >= base_rect.y0 - 32.0
-            and br.y0 <= base_rect.y0
-        )
+        is_below_leg_item = _is_below_legend_item(full_t, br, base_rect)
 
         if br.y1 <= base_rect.y0 + 2.0:
-            # Stop ABOVE short callout labels like "Front side  Backside" or "a c b d e f g"
-            if not is_short_above_label and (is_cap or is_sec or is_prose or len(full_t) > 35):
+            # Allow short above labels ONLY for multi-member side-by-side pairs or diagrams with upward leader lines
+            is_allowed_above_label = (
+                len(full_t) <= 35
+                and not is_cap
+                and not is_leg
+                and not is_sec
+                and not is_prose
+                and not is_adm
+                and (is_multi_member or has_above_leader)
+            )
+            if not is_allowed_above_label:
                 top_fence = max(top_fence, br.y1 + 2.0)
         elif br.y0 >= base_rect.y1 - 4.0:
-            if is_cap or is_leg or is_sec or is_prose or is_below_rule:
+            if is_cap or is_leg or is_sec or is_prose or is_below_rule or is_adm or is_below_leg_item:
                 bottom_fence = min(bottom_fence, br.y0 - 2.0)
 
     # Guarantee valid fence ordering
@@ -940,7 +1188,7 @@ def _compute_crop_rect(
                 continue
             clip_rect |= lr
 
-    # Geometry drawing expansion (2 passes) strictly inside [top_fence, bottom_fence]
+    # Geometry drawing & small callout-overlay image expansion (3 passes) strictly inside [top_fence, bottom_fence]
     valid_drawings: List[pymupdf.Rect] = []
     for dr in raw_drawings:
         raw_dr = pymupdf.Rect(dr["rect"])
@@ -956,29 +1204,65 @@ def _compute_crop_rect(
             continue
         valid_drawings.append(d_rect)
 
-    for _ in range(2):
+    aux_overlay_rects: List[pymupdf.Rect] = []
+    for inf in page_img_infos:
+        ir = pymupdf.Rect(inf["bbox"])
+        if ir.y0 < top_fence - 1.0 or ir.y1 > bottom_fence + 1.0:
+            continue
+        if ir.width > page_w * 0.80 or ir.height > page_h * 0.70:
+            continue
+        if any(ir == b_r for b_r in left_num_badges):
+            continue
+        if ir.contains(base_rect) or (base_rect.contains(ir) and ir.get_area() >= base_rect.get_area() * 0.90):
+            continue
+        if any(ir.intersects(ofr) for ofr in other_fig_rects):
+            continue
+        if any(tr.contains(ir) for tr in ext_table_rects):
+            continue
+        aux_overlay_rects.append(ir)
+
+    geom_rects = valid_drawings + aux_overlay_rects
+    attached_geom_rects: List[pymupdf.Rect] = []
+    for _ in range(3):
         expanded = clip_rect + (-14.0, -14.0, 14.0, 14.0)
         changed = False
-        for d_rect in valid_drawings:
-            if d_rect.intersects(expanded):
-                cand = clip_rect | d_rect
+        for g_rect in geom_rects:
+            if g_rect.intersects(expanded):
+                cand = clip_rect | g_rect
                 if cand.y0 >= top_fence - 1.0 and cand.y1 <= bottom_fence + 1.0:
+                    if not any(g_rect == ag for ag in attached_geom_rects):
+                        attached_geom_rects.append(g_rect)
                     if cand != clip_rect:
                         clip_rect = cand
                         changed = True
         if not changed:
             break
 
-    # Expand to short callout text blocks near/connected to clip_rect inside fences
-    txt_zone = clip_rect + (-26.0, -22.0, 26.0, 22.0)
-    for br, full_t, lines_txt in text_blocks:
+    # Expand ONLY to genuine callout text blocks attached to base_rect, extending leader geometry, or multi-member pairs
+    for tb in text_blocks:
+        br = tb["rect"]
+        full_t = tb["text"]
         if br.y0 < top_fence - 1.0 or br.y1 > bottom_fence + 1.0:
             continue
-        if not _is_callout_candidate_text(full_t):
+        if not _is_callout_candidate_text(
+            full_t,
+            is_bold=tb["is_bold"],
+            max_size=tb["max_size"],
+            x0=float(br.x0),
+            has_left_badge=tb["has_left_badge"],
+        ):
+            continue
+        if _is_below_legend_item(full_t, br, base_rect):
             continue
         if any(tr.contains(br) for tr in ext_table_rects):
             continue
-        if br.intersects(txt_zone):
+        touches_base = br.intersects(base_rect + (-2.0, -2.0, 2.0, 2.0))
+        near_attached_geom = any(
+            br.intersects(g_rect + (-18.0, -16.0, 18.0, 16.0))
+            for g_rect in attached_geom_rects
+        )
+        near_multi_member = is_multi_member and br.intersects(base_rect + (-10.0, -22.0, 10.0, 6.0))
+        if touches_base or near_attached_geom or near_multi_member:
             clip_rect |= br
 
     # Clamp with tidy 4pt padding within page & vertical fences

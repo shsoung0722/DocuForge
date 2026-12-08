@@ -301,6 +301,82 @@ class FigureDocxPipelineTests(unittest.IsolatedAsyncioTestCase):
         req_off = GenerateRequest(include_figures=False)
         self.assertFalse(req_off.include_figures)
 
+    def test_figure_followed_by_table_captions_never_collide(self) -> None:
+        img1 = _make_image_file(self.tmp / "s3.png", 800, 480)
+        img2 = _make_image_file(self.tmp / "s4.png", 800, 480, color=(235, 245, 220))
+        out_docx = self.out_dir / "fig_table_caps.docx"
+        spec = {
+            "document_title": "캡션 충돌 방지 검증",
+            "output_filename": "fig_table_caps",
+            "include_toc": False,
+            "blocks": [
+                {"type": "heading", "level": 1, "text": "설비 구성"},
+                {"type": "heading", "level": 2, "text": "스테이션별 구성"},
+                {
+                    "type": "heading",
+                    "level": 3,
+                    "text": "배출부 구성은 [그림 19] 및 [표 8]을 따르고, 연동부는 [그림 20] 및 [표 9]를 따른다.",
+                },
+                {
+                    "type": "bullets",
+                    "style": "dash",
+                    "items": ["상세 구성: [그림 19], [표 8] 참조"],
+                },
+                # Pattern 1: figure immediately followed by explicit table caption + table
+                {"type": "figure", "image_id": "IMG-A", "caption": "[그림 19. Station 3: DS 1 turn table 1 (A)]"},
+                {"type": "caption", "text": "[표 8. Station 3 구동부 및 배출 감시 센서]"},
+                {"type": "table", "has_header_row": True, "rows": [["태그", "기능"], ["NC N210131", "구동"]]},
+                # Pattern 2: figure immediately followed by table WITHOUT explicit table caption
+                {"type": "figure", "image_id": "IMG-B", "caption": "[그림 20. 아이솔레이터 연동 구성]"},
+                {
+                    "type": "table",
+                    "title": "[표 9. EMS 주요 태그 목록]",
+                    "has_header_row": True,
+                    "rows": [["태그", "기능"], ["V-90053", "진공펌프"]],
+                },
+            ],
+        }
+        build_docx_from_spec(
+            spec=spec,
+            output_path=out_docx,
+            run_word_com=False,
+            figure_assets={
+                "IMG-A": {"output_path": str(img1), "width_px": 800, "height_px": 480},
+                "IMG-B": {"output_path": str(img2), "width_px": 800, "height_px": 480},
+            },
+        )
+        self.assertEqual(validate_docx_ooxml(out_docx), [])
+        self.assertEqual(audit_body_direct_formatting(out_docx), [])
+
+        W = f"{{{W_URI}}}"
+        with zipfile.ZipFile(out_docx, "r") as zf:
+            doc_xml = etree.fromstring(zf.read("word/document.xml"))
+        paras = doc_xml.findall(f"./{W}body/{W}p")
+        cap_paras = [
+            (
+                "".join(p.itertext()).strip(),
+                p.find(f"./{W}pPr/{W}jc").get(f"{W}val") if p.find(f"./{W}pPr/{W}jc") is not None else "left",
+                p.find(f"./{W}pPr/{W}keepNext").get(f"{W}val") if p.find(f"./{W}pPr/{W}keepNext") is not None else "inherited",
+            )
+            for p in paras
+            if p.find(f"./{W}pPr/{W}pStyle") is not None
+            and p.find(f"./{W}pPr/{W}pStyle").get(f"{W}val") == "DFCaption"
+        ]
+        self.assertEqual(
+            cap_paras,
+            [
+                ("[그림 1. Station 3: DS 1 turn table 1 (A)]", "center", "0"),
+                ("[표 1. Station 3 구동부 및 배출 감시 센서]", "left", "inherited"),
+                ("[그림 2. 아이솔레이터 연동 구성]", "center", "0"),
+                ("[표 2. EMS 주요 태그 목록]", "left", "inherited"),
+            ],
+        )
+
+        # Verify Heading3 & bullets references were remapped from [그림 19]/[표 8] -> [그림 1]/[표 1]
+        all_texts = ["".join(p.itertext()).strip() for p in paras]
+        self.assertTrue(any("[그림 1] 및 [표 1]" in t and "[그림 2] 및 [표 2]" in t for t in all_texts))
+        self.assertTrue(any("상세 구성: [그림 1], [표 1] 참조" in t for t in all_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

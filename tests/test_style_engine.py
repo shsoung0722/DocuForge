@@ -258,6 +258,160 @@ class TestStyleEngine(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_multisection_exemplar_header_footer_preserved_and_title_updated(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="df_test_multisect_"))
+        try:
+            base = PRESETS_DIR / "gc_standard_report.docx"
+            self.assertTrue(base.is_file(), "gc_standard_report.docx preset required")
+            unpacked = tmp / "unp"
+            with zipfile.ZipFile(base, "r") as zf:
+                zf.extractall(unpacked)
+
+            # Edit header1.xml tc[1] -> ps[0]="방법서 [STANDARD OPERATING PROCEDURE]", ps[1]="Old Exemplar Title"
+            hdr_path = unpacked / "word" / "header1.xml"
+            h_tree = etree.parse(str(hdr_path))
+            h_root = h_tree.getroot()
+            tcs = h_root.findall(f".//{W}tbl/{W}tr/{W}tc")
+            ps = tcs[1].findall(f"./{W}p")
+            for idx_p, txt_val in ((0, "방법서 [STANDARD OPERATING PROCEDURE]"), (1, "Old Exemplar Title")):
+                for ch in list(ps[idx_p]):
+                    if ch.tag != f"{W}pPr":
+                        ps[idx_p].remove(ch)
+                r = etree.SubElement(ps[idx_p], f"{W}r")
+                t = etree.SubElement(r, f"{W}t")
+                t.text = txt_val
+            h_tree.write(str(hdr_path), encoding="utf-8", xml_declaration=True)
+
+            # Mutate document.xml into 3 sections:
+            # Section 1 (pPr/sectPr) holds headerReference/footerReference;
+            # Section 2 (pPr/sectPr) is landscape with NO refs (Link to Previous);
+            # Section 3 (body/sectPr) is portrait with NO refs (Link to Previous).
+            doc_path = unpacked / "word" / "document.xml"
+            d_tree = etree.parse(str(doc_path))
+            d_root = d_tree.getroot()
+            body = d_root.find(f"./{W}body")
+            orig_sect = body.find(f"./{W}sectPr")
+            self.assertIsNotNone(orig_sect)
+
+            from copy import deepcopy
+
+            sec1 = deepcopy(orig_sect)
+            sec2 = deepcopy(orig_sect)
+            for ref in list(sec2.findall(f"./{W}headerReference")) + list(sec2.findall(f"./{W}footerReference")):
+                sec2.remove(ref)
+            pg_sz2 = sec2.find(f"./{W}pgSz")
+            if pg_sz2 is not None:
+                pg_sz2.set(f"{W}w", "15840")
+                pg_sz2.set(f"{W}h", "12240")
+                pg_sz2.set(f"{W}orient", "landscape")
+
+            # Strip header/footer refs from trailing body/sectPr (simulating Isolator exemplar)
+            for ref in list(orig_sect.findall(f"./{W}headerReference")) + list(orig_sect.findall(f"./{W}footerReference")):
+                orig_sect.remove(ref)
+
+            p1 = etree.Element(f"{W}p")
+            p1_pr = etree.SubElement(p1, f"{W}pPr")
+            p1_pr.append(sec1)
+            p2 = etree.Element(f"{W}p")
+            p2_pr = etree.SubElement(p2, f"{W}pPr")
+            p2_pr.append(sec2)
+            body.insert(0, p1)
+            body.insert(1, p2)
+            d_tree.write(str(doc_path), encoding="utf-8", xml_declaration=True)
+
+            exemplar = tmp / "multisect_exemplar.docx"
+            with zipfile.ZipFile(exemplar, "w", zipfile.ZIP_DEFLATED) as zout:
+                for f in unpacked.rglob("*"):
+                    if f.is_file():
+                        zout.write(f, f.relative_to(unpacked).as_posix())
+
+            out = tmp / "out.docx"
+            spec = {
+                "document_title": "신규 RALUT 사용 SOP",
+                "include_toc": False,
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "목적"},
+                    {"type": "paragraph", "indent_level": 1, "text": "다중 구역 선례 머리글·바닥글 상속 검증"},
+                ],
+            }
+            build_docx_from_spec(spec, out, base_template_path=exemplar, header_label=None, run_word_com=False)
+
+            self.assertEqual(validate_docx_ooxml(out), [])
+            self.assertEqual(audit_body_direct_formatting(out), [])
+
+            with zipfile.ZipFile(out, "r") as zf:
+                doc_xml = etree.fromstring(zf.read("word/document.xml"))
+                final_sect = doc_xml.find(f"./{W}body/{W}sectPr")
+                self.assertIsNotNone(final_sect)
+                child_locals = [ch.tag[len(W):] for ch in final_sect if isinstance(ch.tag, str) and ch.tag.startswith(W)]
+                self.assertIn("headerReference", child_locals)
+                self.assertIn("footerReference", child_locals)
+                self.assertLess(child_locals.index("headerReference"), child_locals.index("pgSz"))
+                self.assertLess(child_locals.index("footerReference"), child_locals.index("pgSz"))
+
+                h_out = etree.fromstring(zf.read("word/header1.xml"))
+                out_tcs = h_out.findall(f".//{W}tbl/{W}tr/{W}tc")
+                out_ps = out_tcs[1].findall(f"./{W}p")
+                self.assertEqual("".join(out_ps[0].itertext()).strip(), "방법서 [STANDARD OPERATING PROCEDURE]")
+                self.assertEqual("".join(out_ps[1].itertext()).strip(), "신규 RALUT 사용 SOP")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_multilevel_bullets_align_under_heading_1_to_4(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="df_test_bullets_"))
+        try:
+            out = tmp / "bullets.docx"
+            spec = {
+                "document_title": "불릿 들여쓰기 검증",
+                "include_toc": False,
+                "blocks": [
+                    {"type": "heading", "level": 1, "text": "1단계 제목"},
+                    {"type": "bullets", "style": "dash", "items": ["1단계 불릿"]},
+                    {"type": "heading", "level": 2, "text": "2단계 제목"},
+                    {"type": "bullets", "style": "dot", "items": ["2단계 불릿"]},
+                    {"type": "heading", "level": 3, "text": "3단계 조항"},
+                    {"type": "bullets", "style": "dash", "items": ["3단계 불릿"]},
+                    {"type": "heading", "level": 4, "text": "4단계 세부 조항"},
+                    {"type": "bullets", "style": "dash", "items": ["4단계 불릿 A", "4단계 불릿 B"]},
+                ],
+            }
+            build_docx_from_spec(spec, out, run_word_com=False)
+
+            self.assertEqual(validate_docx_ooxml(out), [])
+            self.assertEqual(audit_body_direct_formatting(out), [])
+
+            with zipfile.ZipFile(out, "r") as zf:
+                st_root = etree.fromstring(zf.read("word/styles.xml"))
+                styles = st_root.findall(f"{W}style")
+                qformats = [s.get(f"{W}styleId") for s in styles if s.find(f"{W}qFormat") is not None]
+                self.assertEqual(len(qformats), 14)
+                self.assertLessEqual(len(styles), 26)
+
+                num_root = etree.fromstring(zf.read("word/numbering.xml"))
+                for aid in ("2", "3"):
+                    abs_el = num_root.find(f"./{W}abstractNum[@{W}abstractNumId='{aid}']")
+                    self.assertIsNotNone(abs_el)
+                    lvls = abs_el.findall(f"./{W}lvl")
+                    self.assertEqual(len(lvls), 4)
+                    lefts = [lvl.find(f"./{W}pPr/{W}ind").get(f"{W}left") for lvl in lvls]
+                    self.assertEqual(lefts, ["640", "1120", "1780", "2620"])
+
+                doc_root = etree.fromstring(zf.read("word/document.xml"))
+                bullet_ilvls = {}
+                for p in doc_root.findall(f"./{W}body/{W}p"):
+                    txt = "".join(p.itertext()).strip()
+                    np_el = p.find(f"./{W}pPr/{W}numPr")
+                    if np_el is not None and "불릿" in txt:
+                        ilvl_el = np_el.find(f"./{W}ilvl")
+                        bullet_ilvls[txt] = ilvl_el.get(f"{W}val") if ilvl_el is not None else None
+                self.assertEqual(bullet_ilvls.get("1단계 불릿"), "0")
+                self.assertEqual(bullet_ilvls.get("2단계 불릿"), "1")
+                self.assertEqual(bullet_ilvls.get("3단계 불릿"), "2")
+                self.assertEqual(bullet_ilvls.get("4단계 불릿 A"), "3")
+                self.assertEqual(bullet_ilvls.get("4단계 불릿 B"), "3")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

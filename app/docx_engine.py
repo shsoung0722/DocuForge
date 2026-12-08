@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from app.config import PRESETS_DIR, list_preset_files
-from app.ooxml_validator import _CT_SETTINGS_ORDER, validate_docx_ooxml
+from app.ooxml_validator import _CT_SETTINGS_ORDER, _RPR_IDX, _SECTPR_IDX, validate_docx_ooxml
 from app.style_builder import (
     DesignTokens,
     build_canonical_numbering_xml,
@@ -273,6 +273,171 @@ def _normalize_headers_footers(tmp_dir: Path, valid_style_ids: Dict[str, str]) -
         tree.write(str(hf_path), encoding="utf-8", xml_declaration=True)
 
 
+def _insert_ordered_w_child(parent: etree._Element, el: etree._Element, order_map: Dict[str, int]) -> None:
+    """Insert a `w:*` child into `parent` respecting ECMA-376 complex-type order."""
+    local = el.tag[len(W):] if el.tag.startswith(W) else el.tag
+    target_idx = order_map.get(local, len(order_map))
+    insert_pos = len(parent)
+    for idx, ch in enumerate(parent):
+        if not isinstance(ch.tag, str) or not ch.tag.startswith(W):
+            continue
+        ch_local = ch.tag[len(W):]
+        ch_idx = order_map.get(ch_local)
+        if ch_idx is not None and ch_idx > target_idx:
+            insert_pos = idx
+            break
+    parent.insert(insert_pos, el)
+
+
+def _replace_header_paragraph_text(
+    ctx: BuildContext,
+    p_el: etree._Element,
+    new_text: str,
+    default_bold: bool = False,
+) -> None:
+    """
+    Replace text in a header paragraph while preserving its original `<w:pPr>` and first run's `<w:rPr>`
+    (e.g. template-specific 9pt font sizing). Never overwrites paragraphs containing Word fields (PAGE/NUMPAGES).
+    """
+    from copy import deepcopy
+
+    if p_el.find(f".//{W}fldChar") is not None or p_el.find(f".//{W}fldSimple") is not None:
+        return
+
+    first_rpr = None
+    for r_el in p_el.findall(f"./{W}r"):
+        rpr = r_el.find(f"./{W}rPr")
+        if rpr is not None:
+            first_rpr = deepcopy(rpr)
+            break
+
+    for ch in list(p_el):
+        if ch.tag != f"{W}pPr":
+            p_el.remove(ch)
+
+    norm_txt = normalize_scientific_tokens(new_text)
+    if first_rpr is not None and "{{" not in norm_txt:
+        if default_bold:
+            if first_rpr.find(f"./{W}b") is None:
+                _insert_ordered_w_child(first_rpr, _w_el("b"), _RPR_IDX)
+            if first_rpr.find(f"./{W}bCs") is None:
+                _insert_ordered_w_child(first_rpr, _w_el("bCs"), _RPR_IDX)
+        r = _w_el("r")
+        r.append(first_rpr)
+        t = _w_el("t")
+        t.set(f"{{{XML_URI}}}space", "preserve")
+        t.text = norm_txt
+        r.append(t)
+        p_el.append(r)
+        return
+
+    _add_rich_runs(ctx, p_el, new_text, default_bold=default_bold)
+
+
+def _resolve_template_sect_pr(
+    doc_root: etree._Element,
+    tmp_dir: Path,
+    tokens: DesignTokens,
+) -> etree._Element:
+    """
+    Resolve a single clean trailing `<w:sectPr>` from a (potentially multi-section) template:
+    - Preserves Word 'Link to Previous' inheritance by walking all `<w:sectPr>` in document order
+      so `<w:headerReference>` / `<w:footerReference>` declared in Section 1 are never dropped
+      when the final `<w:body>/<w:sectPr>` relies on inheritance.
+    - Falls back to `word/_rels/document.xml.rels` if header/footer parts exist without explicit sectPr refs.
+    - Keeps portrait page geometry if the last section happened to be landscape while Section 1 was portrait.
+    """
+    from copy import deepcopy
+    from lxml import etree
+
+    body = doc_root.find(f"./{W}body")
+    all_sect_prs = doc_root.findall(f".//{W}sectPr")
+    last_body_sect = body.find(f"./{W}sectPr") if body is not None else None
+    sect_pr = deepcopy(last_body_sect) if last_body_sect is not None else _w_el("sectPr")
+
+    # If the last section was landscape (e.g. wide appendix table) while the first section was portrait,
+    # restore portrait pgSz/pgMar from Section 1 so the rebuilt document stays portrait.
+    if all_sect_prs:
+        first_sp = all_sect_prs[0]
+        cur_pg_sz = sect_pr.find(f"./{W}pgSz")
+        first_pg_sz = first_sp.find(f"./{W}pgSz")
+        if (
+            cur_pg_sz is not None
+            and first_pg_sz is not None
+            and cur_pg_sz.get(f"{W}orient") == "landscape"
+            and first_pg_sz.get(f"{W}orient") != "landscape"
+        ):
+            sect_pr.remove(cur_pg_sz)
+            _insert_ordered_w_child(sect_pr, deepcopy(first_pg_sz), _SECTPR_IDX)
+            first_pg_mar = first_sp.find(f"./{W}pgMar")
+            if first_pg_mar is not None:
+                cur_pg_mar = sect_pr.find(f"./{W}pgMar")
+                if cur_pg_mar is not None:
+                    sect_pr.remove(cur_pg_mar)
+                _insert_ordered_w_child(sect_pr, deepcopy(first_pg_mar), _SECTPR_IDX)
+                try:
+                    w_val = int(first_pg_sz.get(f"{W}w") or 11906)
+                    l_val = int(first_pg_mar.get(f"{W}left") or 1276)
+                    r_val = int(first_pg_mar.get(f"{W}right") or 1275)
+                    cw = w_val - l_val - r_val
+                    if 5000 <= cw <= 15000:
+                        tokens.content_width_dxa = cw
+                except (TypeError, ValueError):
+                    pass
+
+    effective_headers: Dict[str, etree._Element] = {}
+    effective_footers: Dict[str, etree._Element] = {}
+    has_title_pg = False
+
+    for sp in all_sect_prs:
+        for href in sp.findall(f"./{W}headerReference"):
+            htype = href.get(f"{W}type") or "default"
+            effective_headers[htype] = deepcopy(href)
+        for fref in sp.findall(f"./{W}footerReference"):
+            ftype = fref.get(f"{W}type") or "default"
+            effective_footers[ftype] = deepcopy(fref)
+        if sp.find(f"./{W}titlePg") is not None:
+            has_title_pg = True
+
+    # Fallback: recover header/footer rels if XML parts exist in package but no sectPr referenced them
+    rels_path = tmp_dir / "word" / "_rels" / "document.xml.rels"
+    if (not effective_headers or not effective_footers) and rels_path.exists():
+        try:
+            r_root = etree.parse(str(rels_path)).getroot()
+            for rel in r_root:
+                rid = rel.get("Id") or ""
+                rtype = rel.get("Type") or ""
+                tgt = (rel.get("Target") or "").lstrip("/")
+                if not rid or not tgt:
+                    continue
+                target_file = tmp_dir / tgt if tgt.startswith("word/") else tmp_dir / "word" / tgt
+                if not target_file.is_file():
+                    continue
+                if not effective_headers and rtype.endswith("/header"):
+                    href = _w_el("headerReference", type="default")
+                    href.set(f"{{{R_URI}}}id", rid)
+                    effective_headers["default"] = href
+                elif not effective_footers and rtype.endswith("/footer"):
+                    fref = _w_el("footerReference", type="default")
+                    fref.set(f"{{{R_URI}}}id", rid)
+                    effective_footers["default"] = fref
+        except Exception:
+            pass
+
+    for old_ref in list(sect_pr.findall(f"./{W}headerReference")) + list(sect_pr.findall(f"./{W}footerReference")):
+        sect_pr.remove(old_ref)
+
+    ordered_refs = list(effective_headers.values()) + list(effective_footers.values())
+    for idx, ref_el in enumerate(ordered_refs):
+        sect_pr.insert(idx, ref_el)
+
+    if ("first" in effective_headers or "first" in effective_footers) and has_title_pg:
+        if sect_pr.find(f"./{W}titlePg") is None:
+            _insert_ordered_w_child(sect_pr, _w_el("titlePg"), _SECTPR_IDX)
+
+    return sect_pr
+
+
 def _insert_setting_element(s_root: etree._Element, el: etree._Element) -> None:
     """Insert a `w:*` child into word/settings.xml respecting ECMA-376 CT_Settings order."""
     local = el.tag[len(W):] if el.tag.startswith(W) else el.tag
@@ -532,10 +697,11 @@ def _make_paragraph(
     page_break_before: bool = False,
     jc_val: Optional[str] = None,
     default_bold: bool = False,
+    num_pr: Optional[Tuple[int, str]] = None,
 ) -> etree._Element:
     """
     Build a Style-First `<w:p>` respecting ECMA-376 CT_PPr ordering:
-    pStyle -> pageBreakBefore -> jc
+    pStyle -> pageBreakBefore -> numPr -> jc
     """
     p = _w_el("p")
     pPr = _w_el("pPr")
@@ -543,6 +709,12 @@ def _make_paragraph(
         pPr.append(_w_el("pStyle", val=style_id))
     if page_break_before:
         pPr.append(_w_el("pageBreakBefore"))
+    if num_pr is not None:
+        ilvl_val, num_id_val = num_pr
+        np_el = _w_el("numPr")
+        np_el.append(_w_el("ilvl", val=str(ilvl_val)))
+        np_el.append(_w_el("numId", val=str(num_id_val)))
+        pPr.append(np_el)
     if jc_val:
         pPr.append(_w_el("jc", val=jc_val))
     if len(pPr) > 0:
@@ -1176,12 +1348,18 @@ _NON_NARRATIVE_SECTION_RE = re.compile(
 )
 
 
+_TABLE_CAP_HINT_RE = re.compile(r"^\[?\s*(?:표|Table)\s*\d*(?:[.:]|\s|$)", re.IGNORECASE)
+_FIG_CAP_HINT_RE = re.compile(r"^\[?\s*(?:그림|도해|Figure|Fig\.?)\s*\d*(?:[.:]|\s|$)", re.IGNORECASE)
+
+
 def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Ensure every table in the narrative body (before appendixes or trailing
     criteria/reference/attachment sections) has a sequential `[표 N. 제목]` caption
     immediately above it, and any figure/image has `[그림 N. 제목]` below it.
-    Also remaps `[표 M]` references in body paragraphs when table numbers shift.
+    Never conflates a figure caption with a following table caption when figures
+    and tables appear back-to-back, and remaps `[표 M]` / `[그림 M]` references
+    across paragraphs, Heading3/4 clauses, and bullet items when numbers shift.
     """
     from copy import deepcopy
 
@@ -1199,7 +1377,10 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
             s = s[1:-1].strip()
         m = re.match(rf"^{kind}\s*(\d+)\s*[.:]?\s*(.*)$", s)
         if m:
-            return m.group(1), (m.group(2).strip() or f"{kind} {m.group(1)}")
+            rest = m.group(2).strip()
+            # Strip accidental duplicate prefixes like "[표 5. 표 5. 제목]"
+            rest = re.sub(rf"^(?:{kind}\s*\d+\s*[.:]\s*)+", "", rest).strip()
+            return m.group(1), (rest or f"{kind} {m.group(1)}")
         return None, s
 
     i = 0
@@ -1230,14 +1411,23 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
 
         if should_number and btype == "table":
             tbl_idx += 1
-            # Check if previous emitted block was a caption for this table
-            if out and out[-1].get("type") == "caption":
+            # Only consume previous caption if it is NOT a figure caption
+            prev_is_table_cap = (
+                bool(out)
+                and out[-1].get("type") == "caption"
+                and not out[-1].get("is_figure_caption")
+                and not _FIG_CAP_HINT_RE.match(str(out[-1].get("text") or "").strip())
+            )
+            if prev_is_table_cap:
                 old_num, title = _clean_caption_title(str(out[-1].get("text", "")), "표")
                 if old_num and old_num != str(tbl_idx):
                     tbl_remap[old_num] = str(tbl_idx)
                 out[-1]["text"] = f"[표 {tbl_idx}. {title}]"
             else:
-                title = str(blk.get("title") or last_heading or f"표 {tbl_idx}").strip()
+                raw_tcap = str(blk.get("title") or last_heading or f"표 {tbl_idx}").strip()
+                old_num, title = _clean_caption_title(raw_tcap, "표")
+                if old_num and old_num != str(tbl_idx):
+                    tbl_remap[old_num] = str(tbl_idx)
                 out.append({"type": "caption", "text": f"[표 {tbl_idx}. {title}]"})
             out.append(blk)
             i += 1
@@ -1246,8 +1436,19 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
         if should_number and btype in ("figure", "image"):
             fig_idx += 1
             out.append(blk)
-            # If next block is already a figure caption, normalize it; otherwise build from caption/title
+            # Only consume following caption block if it actually belongs to this figure (NOT a following table's caption)
+            next_is_fig_cap = False
             if i + 1 < len(blocks) and blocks[i + 1].get("type") == "caption":
+                next_cap_raw = str(blocks[i + 1].get("text") or "").strip()
+                followed_by_table = (i + 2 < len(blocks) and blocks[i + 2].get("type") == "table")
+                if not _TABLE_CAP_HINT_RE.match(next_cap_raw) and (
+                    bool(blocks[i + 1].get("is_figure_caption"))
+                    or bool(_FIG_CAP_HINT_RE.match(next_cap_raw))
+                    or not followed_by_table
+                ):
+                    next_is_fig_cap = True
+
+            if next_is_fig_cap:
                 old_fnum, ftitle = _clean_caption_title(str(blocks[i + 1].get("text", "")), "그림")
                 if old_fnum and old_fnum != str(fig_idx):
                     fig_remap[old_fnum] = str(fig_idx)
@@ -1268,15 +1469,23 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
         out.append(blk)
         i += 1
 
+    def _remap_body_refs(pattern: str, repl_fn: Any) -> None:
+        for blk in out:
+            btype = blk.get("type", "paragraph")
+            if btype == "paragraph" and blk.get("text"):
+                blk["text"] = re.sub(pattern, repl_fn, str(blk["text"]))
+            elif btype == "heading" and int(blk.get("level", 1) or 1) >= 3 and blk.get("text"):
+                blk["text"] = re.sub(pattern, repl_fn, str(blk["text"]))
+            elif btype == "bullets" and isinstance(blk.get("items"), list):
+                blk["items"] = [re.sub(pattern, repl_fn, str(it)) for it in blk["items"]]
+
     if tbl_remap:
         def _repl_tbl_ref(m: re.Match) -> str:
             old_n = m.group(1)
             new_n = tbl_remap.get(old_n, old_n)
             return f"[표 {new_n}]"
 
-        for blk in out:
-            if blk.get("type") == "paragraph" and blk.get("text"):
-                blk["text"] = re.sub(r"\[표\s*(\d+)\]", _repl_tbl_ref, str(blk["text"]))
+        _remap_body_refs(r"\[표\s*(\d+)\]", _repl_tbl_ref)
 
     if fig_remap:
         def _repl_fig_ref(m: re.Match) -> str:
@@ -1284,9 +1493,7 @@ def _normalize_body_captions_and_refs(blocks: List[Dict[str, Any]]) -> List[Dict
             new_n = fig_remap.get(old_n, old_n)
             return f"[그림 {new_n}]"
 
-        for blk in out:
-            if blk.get("type") == "paragraph" and blk.get("text"):
-                blk["text"] = re.sub(r"\[그림\s*(\d+)\]", _repl_fig_ref, str(blk["text"]))
+        _remap_body_refs(r"\[그림\s*(\d+)\]", _repl_fig_ref)
 
     return out
 
@@ -1365,7 +1572,8 @@ def build_docx_from_spec(
         }
         _normalize_headers_footers(tmp_dir, valid_style_ids)
 
-        doc_title = spec.get("document_title") or "보고서"
+        raw_spec_title = str(spec.get("document_title") or "").strip()
+        doc_title = raw_spec_title or "보고서"
         include_toc = bool(spec.get("include_toc", True))
         settings_path = tmp_dir / "word" / "settings.xml"
 
@@ -1383,26 +1591,32 @@ def build_docx_from_spec(
             allow_highlight=False,
         )
 
-        # 3. Preserve exemplar header*.xml / footer*.xml untouched unless header_label is explicitly overridden
-        if header_label:
-            for hdr_file in tmp_dir.glob("word/header*.xml"):
-                h_tree = etree.parse(str(hdr_file))
-                h_root = h_tree.getroot()
-                tbl = h_root.find(f".//{W}tbl")
-                if tbl is not None:
-                    tcs = tbl.findall(f"./{W}tr/{W}tc")
-                    if len(tcs) >= 2:
-                        ps = tcs[1].findall(f"./{W}p")
-                        if len(ps) >= 1:
-                            for ch in list(ps[0]):
-                                if ch.tag != f"{W}pPr":
-                                    ps[0].remove(ch)
-                            _add_rich_runs(ctx, ps[0], header_label, default_bold=False)
-                        if len(ps) >= 2:
-                            for ch in list(ps[1]):
-                                if ch.tag != f"{W}pPr":
-                                    ps[1].remove(ch)
-                            _add_rich_runs(ctx, ps[1], doc_title, default_bold=True)
+        # 3. Preserve exemplar header*.xml / footer*.xml layout & label; update document title cell
+        #    (and label cell only when header_label is explicitly overridden)
+        for hdr_file in tmp_dir.glob("word/header*.xml"):
+            h_tree = etree.parse(str(hdr_file))
+            h_root = h_tree.getroot()
+            hdr_changed = False
+            tbl = h_root.find(f".//{W}tbl")
+            if tbl is not None:
+                tcs = tbl.findall(f"./{W}tr/{W}tc")
+                if len(tcs) >= 2:
+                    ps = tcs[1].findall(f"./{W}p")
+                    if header_label and len(ps) >= 1:
+                        _replace_header_paragraph_text(ctx, ps[0], header_label, default_bold=False)
+                        hdr_changed = True
+                    if len(ps) >= 2:
+                        cur_p1_txt = "".join(ps[1].itertext())
+                        if raw_spec_title or "{{DOC_TITLE}}" in cur_p1_txt:
+                            _replace_header_paragraph_text(ctx, ps[1], doc_title, default_bold=True)
+                            hdr_changed = True
+            # Replace any remaining {{DOC_TITLE}} placeholders outside standard table cell
+            for p_el in h_root.findall(f".//{W}p"):
+                ptxt = "".join(p_el.itertext())
+                if "{{DOC_TITLE}}" in ptxt:
+                    _replace_header_paragraph_text(ctx, p_el, ptxt.replace("{{DOC_TITLE}}", doc_title), default_bold=True)
+                    hdr_changed = True
+            if hdr_changed:
                 h_tree.write(str(hdr_file), encoding="utf-8", xml_declaration=True)
 
         # 4. Rebuild word/document.xml body (Style-First)
@@ -1410,9 +1624,8 @@ def build_docx_from_spec(
         doc_tree = etree.parse(str(doc_xml_path))
         doc_root = doc_tree.getroot()
         body = doc_root.find(f"./{W}body")
-        orig_children = list(body)
 
-        sect_pr = orig_children[-1] if orig_children and orig_children[-1].tag == f"{W}sectPr" else _w_el("sectPr")
+        sect_pr = _resolve_template_sect_pr(doc_root, tmp_dir, tokens)
         toc_nodes = _build_canonical_toc_nodes(ctx) if include_toc else []
 
         body.clear()
@@ -1423,15 +1636,18 @@ def build_docx_from_spec(
         ctx.allow_highlight = True
 
         normalized_blocks = _normalize_body_captions_and_refs(spec.get("blocks") or [])
+        active_heading_level = 2
         for blk in normalized_blocks:
             btype = blk.get("type", "paragraph")
             if btype == "heading":
                 lvl = max(1, min(4, int(blk.get("level", 1) or 1)))
+                active_heading_level = lvl
                 txt = strip_leading_heading_number(blk.get("text", ""), lvl)
                 h_style = {1: "Heading1", 2: "Heading2", 3: "Heading3", 4: "Heading4"}[lvl]
                 body.append(_make_paragraph(ctx, h_style, txt))
 
             elif btype == "attachment_heading":
+                active_heading_level = 1
                 body.append(_build_attachment_heading_node(ctx, blk.get("text", "")))
 
             elif btype == "caption":
@@ -1452,7 +1668,8 @@ def build_docx_from_spec(
                     body.append(_make_paragraph(ctx, "DFCaption", blk.get("text", ""), default_bold=bool(blk.get("bold", False))))
 
             elif btype == "paragraph":
-                ilvl = int(blk.get("indent_level", 3) or 3)
+                raw_ilvl = blk.get("indent_level")
+                ilvl = int(raw_ilvl) if raw_ilvl is not None else active_heading_level
                 p_style = (
                     "DFBody1"
                     if ilvl <= 1
@@ -1471,8 +1688,12 @@ def build_docx_from_spec(
             elif btype == "bullets":
                 b_style = blk.get("style", "dash")
                 l_style = "DFBulletDot" if b_style == "dot" else "DFBulletDash"
+                num_id = "2" if b_style == "dot" else "3"
+                raw_blvl = blk.get("indent_level")
+                b_lvl = max(1, min(4, int(raw_blvl))) if raw_blvl is not None else active_heading_level
+                num_ilvl = b_lvl - 1
                 for item in blk.get("items") or []:
-                    body.append(_make_paragraph(ctx, l_style, str(item)))
+                    body.append(_make_paragraph(ctx, l_style, str(item), jc_val="both", num_pr=(num_ilvl, num_id)))
 
             elif btype == "table":
                 if len(body) > 0 and body[-1].tag == f"{W}tbl":

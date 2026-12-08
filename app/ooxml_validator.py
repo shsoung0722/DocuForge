@@ -265,6 +265,33 @@ _CT_STYLE_ORDER: Tuple[str, ...] = (
     "tcPr",
     "tblStylePr",
 )
+_CT_SECTPR_ORDER: Tuple[str, ...] = (
+    "footnotePr",
+    "endnotePr",
+    "type",
+    "pgSz",
+    "pgMar",
+    "paperSrc",
+    "pgBorders",
+    "lnNumType",
+    "pgNumType",
+    "cols",
+    "formProt",
+    "vAlign",
+    "noEndnote",
+    "titlePg",
+    "textDirection",
+    "bidi",
+    "rtlGutter",
+    "docGrid",
+    "printerSettings",
+    "sectPrChange",
+)
+_SECTPR_IDX: Dict[str, int] = {
+    "headerReference": 0,
+    "footerReference": 0,
+    **{name: i + 1 for i, name in enumerate(_CT_SECTPR_ORDER)},
+}
 _STYLE_IDX = {name: i for i, name in enumerate(_CT_STYLE_ORDER)}
 
 
@@ -348,6 +375,8 @@ def validate_docx_ooxml(docx_path: Path) -> List[str]:
             _check_w_order(rPr, _RPR_IDX, "document.xml <w:rPr>", errors, limit=1)
             if len(errors) > 20:
                 break
+        for sectPr in doc_root.findall(f".//{W}sectPr"):
+            _check_w_order(sectPr, _SECTPR_IDX, "document.xml <w:sectPr>", errors, limit=2)
         body = doc_root.find(f"{W}body")
         if body is not None:
             for tbl in body.findall(f"./{W}tbl"):
@@ -532,6 +561,22 @@ def validate_docx_ooxml(docx_path: Path) -> List[str]:
                     pn_val = (el.get("PartName") or "").lstrip("/").lower()
                     if pn_val:
                         override_parts.add(pn_val)
+
+        for ref_local, expected_rel_suffix in (("headerReference", "/header"), ("footerReference", "/footer")):
+            for href in doc_root.findall(f".//{W}{ref_local}"):
+                ref_rid = href.get(f"{{{R_URI}}}id")
+                if not ref_rid:
+                    errors.append(f"document.xml: r:id 없는 <w:{ref_local}> 존재")
+                    continue
+                if ref_rid not in rels_map:
+                    errors.append(f"document.xml: <w:{ref_local} r:id={ref_rid!r}> 관계 ID가 document.xml.rels에 없음")
+                    continue
+                rel_type, rel_tgt = rels_map[ref_rid]
+                if not rel_type.endswith(expected_rel_suffix):
+                    errors.append(f"document.xml.rels {ref_rid}: <w:{ref_local}> 관계 타입 불일치 ({rel_type!r})")
+                norm_tgt = rel_tgt.lstrip("/") if rel_tgt.startswith("/") else posixpath.normpath(posixpath.join("word", rel_tgt))
+                if norm_tgt not in names:
+                    errors.append(f"document.xml: <w:{ref_local}> 대상 파트 누락 {norm_tgt!r} (rId={ref_rid!r})")
 
         for blip in doc_root.findall(f".//{{{A_URI}}}blip"):
             embed_rid = blip.get(f"{{{R_URI}}}embed")

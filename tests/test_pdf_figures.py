@@ -259,6 +259,84 @@ class PdfFiguresTests(unittest.TestCase):
             "[도해 자산: IMG-089 | IFO.pdf p.210 | 9.7.13.1 Operator / General / Mode – 400012 — Open screen 400012 Operator / Mode]",
         )
 
+    def test_bitmap_numbered_bold_heading_and_short_prose_keep_hmi_embedded(self) -> None:
+        pdf_path = self.tmp_dir / "optima_hmi.pdf"
+        badge_bytes = _make_png_bytes(91, 25, (255, 255, 255), (0, 0, 0))
+        hmi_bytes = _make_png_bytes(1094, 615, (220, 225, 230), (30, 90, 160))
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        # Mimic Optima IFO page 111: bitmap section number '5.2.15' + bold unnumbered heading + HMI screenshot + short prose below
+        page.insert_image(pymupdf.Rect(71.2, 114.6, 104.2, 123.9), stream=badge_bytes)
+        page.insert_text((127.6, 124.0), "Security functions - Screen 000056", fontsize=12, fontname="hebo")
+        page.insert_image(pymupdf.Rect(127.6, 134.0, 521.6, 355.6), stream=hmi_bytes)
+        page.insert_text((127.6, 372.0), "Functions can be switched on or off.", fontsize=11, fontname="helv")
+        doc.save(pdf_path)
+        doc.close()
+
+        cat = scan_pdf_figures(pdf_path, id_prefix="OPT")
+        self.assertEqual(cat["figure_count"], 1)
+        fig = cat["figures"][0]
+        self.assertEqual(fig["extraction_mode"], "embedded")
+        self.assertEqual(fig["section_heading"], "Security functions - Screen 000056")
+        self.assertEqual(fig["callout_labels"], [])
+
+        extracted = extract_selected_figures(
+            cat["figures"],
+            [fig["figure_id"]],
+            self.tmp_dir / "opt_out",
+            use_layout_assist=False,
+        )
+        res = extracted[fig["figure_id"]]
+        self.assertEqual(res["used_extraction_mode"], "embedded")
+        self.assertEqual(res["width_px"], 1094)
+        self.assertEqual(res["height_px"], 615)
+
+    def test_composite_excludes_top_bold_heading_and_bottom_numbered_legend_while_keeping_icon(self) -> None:
+        pdf_path = self.tmp_dir / "optima_composite.pdf"
+        badge_bytes = _make_png_bytes(72, 25, (255, 255, 255), (0, 0, 0))
+        base_bytes = _make_png_bytes(600, 380, (235, 238, 242), (40, 40, 40))
+        icon_bytes = _make_png_bytes(100, 87, (255, 210, 0), (0, 0, 0))
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        # Top left bitmap badge + bold heading just above the diagram
+        page.insert_image(pymupdf.Rect(71.2, 114.6, 97.3, 123.9), stream=badge_bytes)
+        page.insert_text((127.6, 124.0), "Structure of the screens", fontsize=12, fontname="hebo")
+        # Base diagram
+        page.insert_image(pymupdf.Rect(150.0, 145.0, 450.0, 340.0), stream=base_bytes)
+        # Leader line extending right to small warning icon + callout '1'
+        sh = page.new_shape()
+        sh.draw_line(pymupdf.Point(440.0, 230.0), pymupdf.Point(490.0, 230.0))
+        sh.finish(color=(0, 0, 0), width=1.5)
+        sh.commit()
+        page.insert_image(pymupdf.Rect(486.0, 215.0, 520.0, 245.0), stream=icon_bytes)
+        page.insert_text((525.0, 234.0), "1", fontsize=11, fontname="helv")
+        # Numbered legend entry directly below diagram that MUST NOT leak into crop
+        page.insert_text((150.0, 362.0), "1 Status bar (header)", fontsize=11, fontname="hebo")
+        doc.save(pdf_path)
+        doc.close()
+
+        cat = scan_pdf_figures(pdf_path, id_prefix="OCMP")
+        self.assertEqual(cat["figure_count"], 1)
+        fig = cat["figures"][0]
+        self.assertEqual(fig["extraction_mode"], "rendered_crop")
+        self.assertEqual(fig["section_heading"], "Structure of the screens")
+
+        extracted = extract_selected_figures(
+            cat["figures"],
+            [fig["figure_id"]],
+            self.tmp_dir / "ocmp_out",
+            use_layout_assist=False,
+        )
+        clip = extracted[fig["figure_id"]]["clip_bbox"]
+        # Top edge must be strictly below the heading & badge (y1 ~ 126.0)
+        self.assertGreater(clip[1], 126.0)
+        # Bottom edge must be strictly above "1 Status bar (header)" (y0 ~ 351.0)
+        self.assertLess(clip[3], 351.0)
+        # Right edge must include both the warning icon (520.0) and callout '1' (> 525.0)
+        self.assertGreater(clip[2], 525.0)
+
 
 if __name__ == "__main__":
     unittest.main()
